@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="paperBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FCF6EA"/>
+      <stop offset="55%" stop-color="#F5E8D3"/>
+      <stop offset="100%" stop-color="#E7D3B5"/>
+    </linearGradient>
+    <radialGradient id="vinylGrad" cx="35%" cy="30%" r="72%">
+      <stop offset="0%" stop-color="#524236"/>
+      <stop offset="55%" stop-color="#3A2E26"/>
+      <stop offset="100%" stop-color="#271E18"/>
+    </radialGradient>
+    <radialGradient id="labelGrad" cx="38%" cy="32%" r="70%">
+      <stop offset="0%" stop-color="#D4744F"/>
+      <stop offset="100%" stop-color="#A84C2C"/>
+    </radialGradient>
+    <filter id="softShadow" x="-15%" y="-15%" width="130%" height="135%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#3B2816" flood-opacity="0.22"/>
+    </filter>
+    <filter id="discShadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="5" stdDeviation="6" flood-color="#2A1D12" flood-opacity="0.28"/>
+    </filter>
+  </defs>
+
+  <!-- Warm Vintage Cotton-Paper Rounded Tile -->
+  <rect x="18" y="16" width="220" height="220" rx="54" fill="url(#paperBg)" stroke="#C6AC8B" stroke-width="4" filter="url(#softShadow)"/>
+  <rect x="23" y="21" width="210" height="210" rx="49" fill="none" stroke="#FFFDF8" stroke-width="2" stroke-opacity="0.78"/>
+
+  <!-- Subtle Acoustic Soundwave Arcs (Representing Vocal Separation / Stage Aura) -->
+  <path d="M 52 84 A 86 86 0 0 1 84 52" fill="none" stroke="#B85D3B" stroke-width="3.5" stroke-linecap="round" stroke-opacity="0.32"/>
+  <path d="M 204 168 A 86 86 0 0 1 172 200" fill="none" stroke="#4D7C5B" stroke-width="3.5" stroke-linecap="round" stroke-opacity="0.35"/>
+
+  <!-- Analog Vinyl Record -->
+  <g filter="url(#discShadow)">
+    <circle cx="128" cy="126" r="76" fill="url(#vinylGrad)" stroke="#6B5542" stroke-width="3"/>
+  </g>
+
+  <!-- Crisp Vinyl Grooves -->
+  <circle cx="128" cy="126" r="64" fill="none" stroke="#FFF4E3" stroke-opacity="0.14" stroke-width="1.4"/>
+  <circle cx="128" cy="126" r="54" fill="none" stroke="#FFF4E3" stroke-opacity="0.12" stroke-width="1.2"/>
+  <circle cx="128" cy="126" r="44" fill="none" stroke="#FFF4E3" stroke-opacity="0.10" stroke-width="1.1"/>
+
+  <!-- Warm Specular Vinyl Sheen Arcs -->
+  <path d="M 88 86 A 56.5 56.5 0 0 1 142 71" fill="none" stroke="#FFF5E6" stroke-opacity="0.34" stroke-width="3.2" stroke-linecap="round"/>
+  <path d="M 168 166 A 56.5 56.5 0 0 1 114 181" fill="none" stroke="#FFF5E6" stroke-opacity="0.28" stroke-width="3.2" stroke-linecap="round"/>
+
+  <!-- Terracotta Vintage Center Record Label -->
+  <circle cx="128" cy="126" r="32" fill="url(#labelGrad)" stroke="#FAF3E6" stroke-width="2.6"/>
+  <circle cx="128" cy="126" r="24" fill="none" stroke="#FFF8EC" stroke-opacity="0.32" stroke-width="1"/>
+
+  <!-- Minimal Center Spindle -->
+  <circle cx="128" cy="126" r="7.5" fill="#FAF3E6" stroke="#7A371E" stroke-width="1.5"/>
+
+  <!-- Subtle Tonearm Accent on Right -->
+  <g opacity="0.92">
+    <circle cx="200" cy="64" r="9" fill="#B89772" stroke="#6E5640" stroke-width="2"/>
+    <path d="M 200 64 L 188 122 L 171 144" fill="none" stroke="#8C6E52" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect x="161" y="138" width="14" height="8" rx="3" transform="rotate(-48 168 142)" fill="#4A392C"/>
+  </g>
+</svg>
