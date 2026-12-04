@@ -226,7 +226,7 @@ class RealtimeStemMixer:
         focus_amount: float = 0.0,
         vocal_duck_target: float = 1.0,
     ) -> np.ndarray:
-        """Mix stems (N, 4 or 5, 2) with Phase 2 focus hall DSP, 20ms vocal ducking & midnight DSP."""
+        """Mix stems (N, 4 or 5, 2) with continuous focus hall DSP, 20ms vocal ducking & midnight DSP."""
         n = stems.shape[0]
         has_residual = stems.shape[1] >= 5
 

@@ -10,10 +10,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import os
 import sys
 import threading
 import time
-from typing import Optional
+from typing import Literal, Optional
 
 import numpy as np
 from scipy.signal import butter, lfilter
@@ -48,7 +49,10 @@ DEFAULT_VOICE_APPS: frozenset[str] = frozenset(
 class VoiceMonitorSnapshot:
     enabled: bool
     mic_vad_enabled: bool
+    mic_vad_mode: str
     mic_open: bool
+    call_active: bool
+    call_app_name: str
     mic_device_name: str
     mic_db: float
     mic_noise_floor_db: float
@@ -119,26 +123,31 @@ class VoiceActivityMonitor:
         self,
         voice_apps: frozenset[str] = DEFAULT_VOICE_APPS,
         mic_keyword: Optional[str] = None,
-        mic_vad_enabled: bool = True,
+        mic_vad_mode: Literal["call_only", "off", "always"] = "call_only",
         duck_vocal_level: float = 0.05,
-        hold_sec: float = 0.75,
-        mic_margin_db: float = 10.5,
-        mic_abs_floor_db: float = -44.0,
+        hold_sec: float = 0.60,
+        mic_margin_db: float = 13.0,
+        mic_abs_floor_db: float = -38.0,
         remote_peak_thresh: float = 0.012,
+        mic_min_speech_frames: int = 4,  # ~60ms sustained voice required (rejects keyboard clicks/desk taps!)
     ) -> None:
         self._voice_apps = set(voice_apps)
         self._mic_keyword = mic_keyword
-        self._mic_vad_enabled = bool(mic_vad_enabled)
+        self._mic_vad_mode: str = mic_vad_mode if mic_vad_mode in ("call_only", "off", "always") else "call_only"
         self._duck_vocal_level = float(np.clip(duck_vocal_level, 0.0, 0.5))
         self._hold_sec = float(hold_sec)
         self._mic_margin_db = float(mic_margin_db)
         self._mic_abs_floor_db = float(mic_abs_floor_db)
         self._remote_peak_thresh = float(remote_peak_thresh)
+        self._mic_min_speech_frames = max(1, int(mic_min_speech_frames))
+        self._mic_consec_frames = 0
 
         self._lock = threading.Lock()
         self._mic_op_lock = threading.Lock()
         self._running = False
         self._enabled = False
+        self._call_active = False
+        self._call_app_name = ""
         self._mic_dev: Optional[AudioDeviceInfo] = None
         self._mic_stream: Optional[sd.InputStream] = None
         self._session_thread: Optional[threading.Thread] = None
@@ -159,6 +168,23 @@ class VoiceActivityMonitor:
         self._vbcable_default_warn = False
         self._last_error = ""
 
+    def _should_open_mic_locked(self) -> bool:
+        if not (self._running and self._enabled):
+            return False
+        if self._mic_vad_mode == "always":
+            return True
+        if self._mic_vad_mode == "call_only":
+            return self._call_active
+        return False
+
+    def _sync_mic_stream_state(self) -> None:
+        with self._lock:
+            want = self._should_open_mic_locked()
+        if want:
+            self._open_mic_stream()
+        else:
+            self._close_mic_stream()
+
     def set_enabled(self, enabled: bool) -> None:
         want = bool(enabled)
         with self._lock:
@@ -166,29 +192,27 @@ class VoiceActivityMonitor:
             if not want:
                 self._last_voice_time = 0.0
                 self._mic_speaking = False
-            running = self._running
-            use_mic = self._mic_vad_enabled
+                self._mic_consec_frames = 0
+        self._sync_mic_stream_state()
 
-        if running:
-            if want and use_mic:
-                self._open_mic_stream()
-            else:
-                self._close_mic_stream()
+    def set_mic_vad_mode(self, mode: str) -> None:
+        clean = mode if mode in ("call_only", "off", "always") else "call_only"
+        with self._lock:
+            self._mic_vad_mode = clean
+            if clean == "off":
+                self._mic_speaking = False
+                self._mic_consec_frames = 0
+        self._sync_mic_stream_state()
 
     def set_mic_vad_enabled(self, enabled: bool) -> None:
-        want_mic = bool(enabled)
-        with self._lock:
-            self._mic_vad_enabled = want_mic
-            if not want_mic:
-                self._mic_speaking = False
-            running = self._running
-            active_mode = self._enabled
+        """Backward-compatible helper: False -> 'off', True -> 'call_only'."""
+        self.set_mic_vad_mode("call_only" if enabled else "off")
 
-        if running:
-            if active_mode and want_mic:
-                self._open_mic_stream()
-            else:
-                self._close_mic_stream()
+    def set_call_active_for_test(self, active: bool, app_name: str = "") -> None:
+        with self._lock:
+            self._call_active = bool(active)
+            self._call_app_name = app_name if active else ""
+        self._sync_mic_stream_state()
 
     def is_enabled(self) -> bool:
         with self._lock:
@@ -218,8 +242,11 @@ class VoiceActivityMonitor:
             )
             return VoiceMonitorSnapshot(
                 enabled=self._enabled,
-                mic_vad_enabled=self._mic_vad_enabled,
+                mic_vad_enabled=self._mic_vad_mode != "off",
+                mic_vad_mode=self._mic_vad_mode,
                 mic_open=mic_open,
+                call_active=self._call_active,
+                call_app_name=self._call_app_name,
                 mic_device_name=self._mic_dev.name if self._mic_dev else "未启用（按需开启）",
                 mic_db=self._mic_db,
                 mic_noise_floor_db=self._noise_floor_db,
@@ -286,24 +313,20 @@ class VoiceActivityMonitor:
         self._close_mic_stream()
 
     def resume_mic_after_portaudio_refresh(self) -> None:
-        """Re-open mic stream after PortAudio refresh ONLY if voice mode + mic VAD are enabled."""
-        with self._lock:
-            should_open = self._running and self._enabled and self._mic_vad_enabled
-        if should_open:
-            self._open_mic_stream()
+        """Re-open mic stream after PortAudio refresh ONLY if voice mode & mic policy require it."""
+        self._sync_mic_stream_state()
 
     def start(self) -> None:
         self._stop_event.clear()
         self._vbcable_default_warn = is_windows_default_mic_vbcable()
         with self._lock:
             self._running = True
-            should_open_mic = self._enabled and self._mic_vad_enabled
+            should_open_mic = self._should_open_mic_locked()
 
-        # Privacy guarantee: ONLY open mic if already in Voice/Dual mode!
+        # Privacy guarantee: in default 'call_only' mode, physical mic stays CLOSED until a real voice call starts!
         if should_open_mic:
             self._open_mic_stream()
         else:
-            # Record detected safe mic name without opening hardware stream
             self._mic_dev = find_safe_builtin_mic(self._mic_keyword)
 
         # Start Windows WASAPI per-process session peak meter thread (zero audio capture!)
@@ -328,26 +351,41 @@ class VoiceActivityMonitor:
         assert self._bp_b is not None and self._bp_a is not None and self._bp_z is not None
         filtered, self._bp_z = lfilter(self._bp_b, self._bp_a, mono, zi=self._bp_z)
         rms = float(np.sqrt(np.mean(filtered * filtered) + 1e-12))
+        peak = float(np.max(np.abs(filtered))) if filtered.size > 0 else 0.0
+        crest = peak / max(rms, 1e-6)
         db = 20.0 * math.log10(max(rms, 1e-6))
 
         now = time.perf_counter()
         with self._lock:
             self._mic_db = db
             thresh = max(self._mic_abs_floor_db, self._noise_floor_db + self._mic_margin_db)
-            speaking = db > thresh
+            # Reject sharp impulsive transients (keyboard clacks / mouse clicks / desk taps have crest > 5.2)
+            is_voice_frame = (db > thresh) and (crest < 5.2)
+            if is_voice_frame:
+                self._mic_consec_frames += 1
+            else:
+                self._mic_consec_frames = 0
+
+            speaking = self._mic_consec_frames >= self._mic_min_speech_frames
             self._mic_speaking = speaking
             if speaking:
                 if self._enabled:
                     self._last_voice_time = now
                 self._noise_floor_db = 0.999 * self._noise_floor_db + 0.001 * min(db, -32.0)
-            else:
+            elif not is_voice_frame:
                 self._noise_floor_db = 0.97 * self._noise_floor_db + 0.03 * max(-70.0, min(db, -38.0))
 
     def _session_meter_loop(self) -> None:
-        """Poll Windows Core Audio session peak meters for meeting/voice apps."""
+        """Poll Windows Core Audio render peak meters AND active voice-call microphone capture sessions."""
         try:
             import comtypes
-            from pycaw.pycaw import AudioUtilities, IAudioMeterInformation
+            import psutil
+            from pycaw.pycaw import (
+                AudioUtilities,
+                IAudioMeterInformation,
+                IAudioSessionControl2,
+                IAudioSessionManager2,
+            )
 
             comtypes.CoInitialize()
         except Exception as exc:
@@ -358,12 +396,14 @@ class VoiceActivityMonitor:
         cached_meters: list[tuple[str, object]] = []
         last_enum = 0.0
         last_warn_check = 0.0
+        my_pid = os.getpid()
 
         try:
             while not self._stop_event.is_set():
                 now = time.perf_counter()
 
                 if now - last_enum >= 1.2:
+                    # 1) Remote voice playback peak meters (Tencent Meeting / QQ / WeChat / Discord / Zoom)
                     new_meters: list[tuple[str, object]] = []
                     try:
                         for sess in AudioUtilities.GetAllSessions():
@@ -382,6 +422,49 @@ class VoiceActivityMonitor:
                     except Exception:
                         pass
                     cached_meters = new_meters
+
+                    # 2) Detect whether any known voice/meeting app currently holds an ACTIVE mic capture session
+                    #    (True ONLY during real voice calls/meetings — NEVER triggered by text chat or roommates!)
+                    call_app = ""
+                    try:
+                        dev_enum = AudioUtilities.GetDeviceEnumerator()
+                        coll = dev_enum.EnumAudioEndpoints(1, 1)  # eCapture=1, DEVICE_STATE_ACTIVE=1
+                        for i in range(coll.GetCount()):
+                            ep = coll.Item(i)
+                            try:
+                                mgr = ep.Activate(
+                                    IAudioSessionManager2._iid_, comtypes.CLSCTX_ALL, None
+                                ).QueryInterface(IAudioSessionManager2)
+                                se = mgr.GetSessionEnumerator()
+                                for j in range(se.GetCount()):
+                                    ctl = se.GetSession(j)
+                                    if int(ctl.GetState()) != 1:  # AudioSessionStateActive == 1
+                                        continue
+                                    ctl2 = ctl.QueryInterface(IAudioSessionControl2)
+                                    pid = int(ctl2.GetProcessId())
+                                    if pid <= 0 or pid == my_pid:
+                                        continue
+                                    try:
+                                        cname = psutil.Process(pid).name().lower()
+                                    except Exception:
+                                        continue
+                                    if cname in self._voice_apps:
+                                        call_app = cname
+                                        break
+                            except Exception:
+                                continue
+                            if call_app:
+                                break
+                    except Exception:
+                        pass
+
+                    prev_call = self._call_active
+                    with self._lock:
+                        self._call_active = bool(call_app)
+                        self._call_app_name = call_app
+                    if prev_call != bool(call_app):
+                        self._sync_mic_stream_state()
+
                     last_enum = now
 
                 if now - last_warn_check >= 3.0:

@@ -7,7 +7,7 @@ import numpy as np
 
 from focus_stage.audio_devices import get_live_default_output_endpoint, refresh_audio_devices
 from focus_stage.dsp import MidnightEarCareProcessor, VocalDistanceProcessor
-from focus_stage.focus_monitor import FocusMonitor
+from focus_stage.focus_monitor import FocusMonitor, classify_cognitive_context
 from focus_stage.mixer import RealtimeStemMixer
 from focus_stage.voice_monitor import VoiceActivityMonitor, find_safe_builtin_mic
 
@@ -86,28 +86,35 @@ def test_live_monitors() -> None:
     fm.set_mode("auto")
     fm.start()
 
-    # Privacy check 2: Lazy mic open! Must remain CLOSED when voice ducking is disabled
-    vm = VoiceActivityMonitor()
-    vm.set_enabled(False)
-    vm.start()
-    assert vm.is_mic_open() is False, "Mic must NOT be opened when voice mode is disabled!"
-
-    # Enable voice mode -> opens mic lazily; disable -> closes immediately
+    # Privacy check 2: Default 'call_only' mode MUST keep mic CLOSED even in Dual/Voice mode when NOT in a call!
+    vm = VoiceActivityMonitor(mic_vad_mode="call_only")
     vm.set_enabled(True)
+    vm.start()
+    assert vm.is_mic_open() is False, "In default 'call_only' mode, mic MUST stay closed when not in a voice call!"
+
+    # Simulate joining Tencent Meeting (active capture session) -> mic opens automatically; hang up -> closes!
+    vm.set_call_active_for_test(True, "wemeetapp.exe")
     if mic is not None:
-        assert vm.is_mic_open() is True, "Mic should open lazily when voice mode is enabled!"
-    time.sleep(0.8)
+        assert vm.is_mic_open() is True, "Mic should open when a real voice call starts in 'call_only' mode!"
+    time.sleep(0.5)
     fs = fm.snapshot()
     vs = vm.snapshot()
     assert fs.window_title == "", f"Window title should stay empty when read_browser_titles=False, got {fs.window_title!r}"
 
+    vm.set_call_active_for_test(False, "")
+    assert vm.is_mic_open() is False, "Mic must close immediately when the voice call ends!"
+
+    # Privacy check 3: 'off' mode keeps mic closed even during a call; 'always' opens in voice mode and closes on exit
+    vm.set_mic_vad_mode("off")
+    vm.set_call_active_for_test(True, "wemeetapp.exe")
+    assert vm.is_mic_open() is False, "Mic must remain closed in 'off' mode even during a call!"
+
+    vm.set_mic_vad_mode("always")
+    vm.set_call_active_for_test(False, "")
+    if mic is not None:
+        assert vm.is_mic_open() is True, "Mic should open in 'always' mode when voice mode is enabled!"
     vm.set_enabled(False)
     assert vm.is_mic_open() is False, "Mic must close immediately when leaving voice mode!"
-
-    # Privacy check 3: mic_vad_enabled=False keeps mic closed even in voice mode
-    vm.set_mic_vad_enabled(False)
-    vm.set_enabled(True)
-    assert vm.is_mic_open() is False, "Mic must remain closed when mic_vad_enabled=False!"
 
     fm.stop()
     vm.stop()
@@ -123,8 +130,83 @@ def test_live_monitors() -> None:
     )
 
 
+def test_4d_continuous_flow_and_anti_false_ducking() -> None:
+    # 1) Content cognitive tier separation
+    w_write, _ = classify_cognitive_context("winword.exe", "")
+    w_code, _ = classify_cognitive_context("code.exe", "")
+    w_pdf, _ = classify_cognitive_context("acrobat.exe", "")
+    w_excel, _ = classify_cognitive_context("excel.exe", "")
+    w_chat, _ = classify_cognitive_context("qq.exe", "")
+    assert w_write >= w_code > w_pdf > w_excel > w_chat == 0.0
+
+    # Browser tiers
+    b_doc, _ = classify_cognitive_context("msedge.exe", "Overleaf - My Paper", read_titles=True)
+    b_arxiv, _ = classify_cognitive_context("msedge.exe", "2401.12345 arXiv paper", read_titles=True)
+    b_bili, _ = classify_cognitive_context("msedge.exe", "哔哩哔哩 Bilibili", read_titles=True)
+    assert b_doc > b_arxiv > b_bili == 0.0
+
+    # 2) Continuous flow curve: gentle (~90s default) vs fast (~25s) + fragmentation damping
+    fm_fast = FocusMonitor(pace="fast")
+    fm_gentle = FocusMonitor(pace="gentle")
+    fast_vals = []
+    gentle_vals = []
+    for _ in range(90):
+        _, tf = fm_fast.step_model(1.0, content_weight=0.92, activity_intensity=0.85, idle_sec=1.0, switches_30s=1, away_sec=0.0, pace="fast")
+        _, tg = fm_gentle.step_model(1.0, content_weight=0.92, activity_intensity=0.85, idle_sec=1.0, switches_30s=1, away_sec=0.0, pace="gentle")
+        fast_vals.append(tf)
+        gentle_vals.append(tg)
+
+    assert fast_vals[4] < fast_vals[19] < fast_vals[44]
+    assert fast_vals[24] > gentle_vals[24] + 0.12
+    assert gentle_vals[89] > gentle_vals[24] + 0.12
+
+    # Fragmentation penalty (rapid alt-tabbing 10 times in 30s)
+    _, t_steady = fm_fast.step_model(0.1, content_weight=0.92, activity_intensity=0.85, idle_sec=1.0, switches_30s=1, away_sec=0.0, pace="fast")
+    _, t_frag = fm_fast.step_model(0.1, content_weight=0.92, activity_intensity=0.85, idle_sec=1.0, switches_30s=10, away_sec=0.0, pace="fast")
+    assert t_frag < t_steady * 0.70
+
+    # 3) Anti-false-ducking: brief keyboard click impulse MUST NOT trigger mic ducking, sustained speech MUST!
+    from scipy.signal import butter
+    vm = VoiceActivityMonitor()
+    vm.set_enabled(True)
+    sr = 48000
+    b, a = butter(2, [250.0 / (0.5 * sr), 3400.0 / (0.5 * sr)], btype="bandpass")
+    vm._bp_b = b.astype(np.float32)
+    vm._bp_a = a.astype(np.float32)
+    vm._bp_z = np.zeros(max(len(a), len(b)) - 1, dtype=np.float32)
+    frame_n = 720  # 15ms
+
+    # Simulate sharp keyboard clack (1ms spike -> high crest factor) for 5 frames
+    click = np.zeros((frame_n, 1), dtype=np.float32)
+    click[100:112, 0] = 0.25
+    for _ in range(5):
+        vm._mic_callback(click, frame_n, None, None)
+    assert vm.snapshot().mic_speaking is False, "Keyboard clack falsely triggered vocal ducking!"
+
+    # Simulate real sustained human speech (500Hz vowel over 6 frames = 90ms)
+    t_f = np.arange(frame_n, dtype=np.float32) / sr
+    speech = (0.08 * np.sin(2 * np.pi * 520 * t_f))[:, None].astype(np.float32)
+    for _ in range(6):
+        vm._mic_callback(speech, frame_n, None, None)
+    assert vm.snapshot().mic_speaking is True, "Real sustained speech failed to trigger vocal ducking!"
+
+    # 4) VocalDistanceProcessor at 60% push-back keeps ballad vocal clearly audible (never vanishes!)
+    vdp = VocalDistanceProcessor(samplerate=44100)
+    t_v = np.arange(4410, dtype=np.float32) / 44100
+    ballad = np.stack([0.15 * np.sin(2 * np.pi * 650 * t_v), 0.15 * np.sin(2 * np.pi * 650 * t_v)], axis=-1).astype(np.float32)
+    out60 = vdp.process(ballad, focus_amount=0.60)
+    ratio60 = float(np.sqrt(np.mean(out60 * out60)) / np.sqrt(np.mean(ballad * ballad)))
+    assert ratio60 > 0.45, f"Vocals too quiet/swallowed at 60% focus: ratio={ratio60:.3f}"
+
+    print(
+        f"[PASS] 4d_flow_and_anti_false_ducking | gentle@25s/90s={gentle_vals[24]*80:.0f}%/{gentle_vals[89]*80:.0f}% | "
+        f"click_rejected=True | speech_triggered=True | ballad@60%_ratio={ratio60:.2f}"
+    )
+
+
 if __name__ == "__main__":
     test_phase2_dsp_speed_and_quality()
     test_20ms_vocal_only_ducking()
+    test_4d_continuous_flow_and_anti_false_ducking()
     test_live_monitors()
     print("ALL PHASE 2 TESTS PASSED!")

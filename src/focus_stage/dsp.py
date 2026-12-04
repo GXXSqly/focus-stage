@@ -178,8 +178,8 @@ class VocalDistanceProcessor:
             self._lp_state[:] = vocals[-1]
             return vocals
 
-        # 1) Warm low-pass roll-off: 16kHz -> 1.35kHz (softens distracting speech consonants)
-        cutoff_hz = 16000.0 * ((1350.0 / 16000.0) ** f)
+        # 1) Warm low-pass roll-off: 16kHz -> 2.2kHz (softens speech consonants while keeping ballad vocals intact!)
+        cutoff_hz = 16000.0 * ((2200.0 / 16000.0) ** f)
         alpha = 1.0 - math.exp(-2.0 * math.pi * cutoff_hz / self.samplerate)
         b = np.array([alpha], dtype=np.float32)
         a = np.array([1.0, -(1.0 - alpha)], dtype=np.float32)
@@ -191,11 +191,10 @@ class VocalDistanceProcessor:
         # 2) Concert-hall reverb wet signal fed from softened vocal
         wet_hall = self._reverb.process_wet(softened)
 
-        # 3) Clear, unmistakable acoustic distance blend:
-        #    f=0.0 -> dry=1.00, hall=0.00 (singer right in front of you)
-        #    f=1.0 -> dry=0.10, hall=0.40 (singer softly humming from the back of a warm hall)
-        dry_gain = 1.0 - 0.90 * (f ** 0.80)
-        wet_gain = 0.42 * (f ** 1.05)
+        # 3) Natural distant-hall blend with musical floor so soft ballad vocals NEVER vanish:
+        #    f=0.0 -> dry=1.00, hall=0.00 | f=0.6 -> dry=0.51, hall=0.26 | f=1.0 -> dry=0.24, hall=0.44
+        dry_gain = 1.0 - 0.76 * (f ** 0.88)
+        wet_gain = 0.44 * (f ** 1.02)
         return (softened * dry_gain + wet_hall * wet_gain).astype(np.float32, copy=False)
 
 

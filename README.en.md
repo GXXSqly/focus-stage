@@ -56,8 +56,8 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>🧠 Auto-Focus + Voice Dual Mode</h3>
-      <p>Automatically recedes vocals when you focus on your IDE, docs, or papers and glides back to full clear vocals when you switch away — seamlessly layered with 20ms vocal-only ducking.</p>
+      <h3>🧠 Organic Flow Sensing &amp; Call-Gated Mic</h3>
+      <p>Continuously adapts vocal distance by task tier (writing/coding &gt; reading &gt; light office &gt; leisure), interaction cadence, and sustained flow — with <b>your physical mic kept 100% closed outside real voice calls</b> so nearby room chatter never triggers false ducking.</p>
     </td>
     <td width="50%" valign="top">
       <h3>📻 Warm Vintage Paper UI &amp; Bluetooth Auto-Reconnect</h3>
@@ -132,8 +132,8 @@ uv sync
 > [!TIP]
 > **100% Verifiably Local & Offline**: Outside the one-time model downloader (`tools/download_models.py`), `src/focus_stage/` contains **zero** network client libraries and **zero** telemetry. You can block FocusStage in Windows Firewall completely and every feature keeps working identically.
 
-- **Zero Keylogging**: Auto-focus uses Windows `GetLastInputInfo()` (returns only an opaque OS idle timestamp) + foreground process name — **zero keyboard hooks, zero `GetAsyncKeyState` polling**. Browser tab title keyword matching can also be disabled with one click in the tray menu.
-- **Lazy Physical Microphone Access & Zero Idle Mic Indicator**: With v0.2 native Process Loopback capture, **no Windows taskbar microphone icon appears in Original / Focus / Midnight / Bypass modes**. Your physical microphone is only opened in Voice / Dual modes, computes only a scalar energy level (dB) in RAM (**never recorded, never transcribed**), and can be disabled completely in tray Privacy Controls. See [**PRIVACY.md**](PRIVACY.md) for the full Windows API audit table.
+- **Zero Keylogging**: Continuous flow sensing observes only Windows `GetLastInputInfo().dwTime` idle-timestamp ticks + foreground process name — **zero keyboard hooks, zero `GetAsyncKeyState` polling**. Browser tab title matching can be disabled with one click in tray Privacy Controls.
+- **Call-Gated Physical Microphone (Default)**: Native Process Loopback avoids opening any recording device, and your physical microphone stays **100% closed even in Dual mode** until an actual voice/meeting app (Zoom, Teams, Discord, Tencent Meeting, QQ, WeChat) opens an active call session — **zero taskbar mic icon and zero false triggers from nearby chatter or typing**. Three tray mic policies (`Call-Only` / `Off` / `Always`) are included. See [**PRIVACY.md**](PRIVACY.md).
 
 ---
 

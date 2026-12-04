@@ -23,10 +23,10 @@ Select-String -Path "src\focus_stage\*.py" -Pattern "requests|urllib|httpx|aioht
 
 | Feature / 功能 | Windows API / Library | What Is Read / 读取内容 | What Is NEVER Done / 绝不做的事 |
 | :--- | :--- | :--- | :--- |
-| **Voice-Chat Mic Ducking**<br>连麦开口 20ms 消原唱 | `sounddevice` (`WASAPI` built-in mic) | Computes a single scalar RMS loudness (dB) over 250–3400 Hz in memory, then discards PCM samples immediately.<br>仅在内存计算人声频段响度数值（dB），原始波形立即丢弃。 | **Lazy Open（物理麦按需开启）**：非「连麦 / 双开」模式（含直通模式）彻底关闭物理麦克风硬件。<br>绝不录音、绝不写磁盘、绝不做语音识别。<br>可在托盘「隐私控制」中完全禁用物理麦克风。 |
+| **Voice-Chat Mic Ducking**<br>连麦开口 20ms 消原唱 | `sounddevice` (`WASAPI` built-in mic) | Computes a single scalar RMS loudness (dB) over 250–3400 Hz in memory, then discards PCM samples immediately.<br>仅在内存计算人声频段响度数值（dB），原始波形立即丢弃。 | **Call-Gated（默认仅通话时自动开麦）**：平时不连麦时即便挂在「双开」模式也彻底关闭物理麦（室友聊天/敲键盘零误触）。<br>绝不录音、绝不写磁盘、绝不做语音识别。<br>托盘提供 3 档策略（仅通话开麦 / 完全禁用 / 始终监听）。 |
 
-> **v0.2 Update — Zero Taskbar Mic Indicator in Non-Voice Modes / 非连麦模式零麦克风图标**:  
-> By default, FocusStage v0.2 captures your music player via Windows 10/11 native **`WASAPI Process Loopback` (`VAD\Process_Loopback`)**, which does **not** open any recording/microphone endpoint. Therefore, in Original / Focus / Midnight / Bypass modes, the Windows taskbar microphone icon stays completely OFF. (Only if you manually switch to legacy `VB-CABLE` capture mode will Windows display its capture indicator for `CABLE Output`.)
+> **v0.3 Update — Zero Idle Taskbar Mic Indicator / 平时零麦克风图标**:  
+> FocusStage captures your music player via Windows 10/11 native **`WASAPI Process Loopback` (`VAD\Process_Loopback`)** and keeps your physical microphone closed by default (`call_only`) until an actual meeting/voice app starts a call. Therefore, during everyday listening and auto-focus work, the Windows taskbar microphone icon stays completely OFF.
 | **Meeting / Voice App Detection**<br>腾讯会议 / QQ / 微信 / Discord 检测 | `pycaw` (`IAudioMeterInformation.GetPeakValue`) | Reads only a `0.0–1.0` peak volume float from known voice app sessions.<br>仅读取语音软件会话的 `0.0–1.0` 电平跳动值。 | **绝不抓取或监听任何通话语音内容**。 |
 | **Auto-Focus Window Sensing**<br>双开模式自动感知专注 | `GetForegroundWindow`, `GetLastInputInfo`, `psutil` | Checks foreground executable name + OS idle timestamp (`GetLastInputInfo`). Optionally checks browser tab title keywords.<br>仅检测前台程序名 + 系统空闲时间戳（可选匹配浏览器工作标签词）。 | **零键盘钩子、零 `GetAsyncKeyState` 按键探测**。<br>`GetLastInputInfo` 仅返回系统最后活动时间，从 API 层面不可能得知按了什么键。<br>可在托盘「隐私控制」中关闭浏览器标题读取。 |
 | **Now-Playing Track & Transport**<br>当前曲目显示与切歌 | Windows `SMTC` (`winrt.windows.media.control`) | Reads current playing song title / artist from Windows Media Controls. | 仅用于界面显示，不记录听歌历史、不上传。 |

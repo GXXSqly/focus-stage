@@ -1031,12 +1031,34 @@ class FocusStagePillWindow(QWidget):
         act_reconn = out_menu.addAction("刷新并重连耳机 / 扬声器")
         act_reconn.triggered.connect(self._reconnect_audio_action)
 
-        priv_menu = self.tray_menu.addMenu("隐私控制")
-        act_mic_vad = priv_menu.addAction("连麦时按需启用内置麦克风（非连麦自动关闭）")
-        act_mic_vad.setCheckable(True)
-        act_mic_vad.setChecked(self.settings.mic_vad_enabled)
-        act_mic_vad.triggered.connect(self._toggle_mic_vad)
+        flow_menu = self.tray_menu.addMenu("心流节奏")
+        pace_grp = QActionGroup(flow_menu)
+        act_gentle = flow_menu.addAction("润物细无声（约 90 秒缓沉 · 默认）")
+        act_gentle.setCheckable(True)
+        act_gentle.setChecked(self.settings.focus_pace != "fast")
+        act_gentle.triggered.connect(lambda: self._select_focus_pace("gentle"))
+        pace_grp.addAction(act_gentle)
 
+        act_fast = flow_menu.addAction("偏快沉入（约 25 秒到位）")
+        act_fast.setCheckable(True)
+        act_fast.setChecked(self.settings.focus_pace == "fast")
+        act_fast.triggered.connect(lambda: self._select_focus_pace("fast"))
+        pace_grp.addAction(act_fast)
+
+        priv_menu = self.tray_menu.addMenu("隐私控制")
+        mic_grp = QActionGroup(priv_menu)
+        for m_val, m_label in (
+            ("call_only", "物理麦：仅语音/会议通话时自动开麦（推荐）"),
+            ("off", "物理麦：完全禁用（仅对面说话时消原唱）"),
+            ("always", "物理麦：连麦/双开模式始终监听本机麦"),
+        ):
+            a_m = priv_menu.addAction(m_label)
+            a_m.setCheckable(True)
+            a_m.setChecked(self.settings.mic_vad_mode == m_val)
+            a_m.triggered.connect(lambda checked=False, mv=m_val: self._select_mic_vad_mode(mv))
+            mic_grp.addAction(a_m)
+
+        priv_menu.addSeparator()
         act_tab_title = priv_menu.addAction("双开模式识别浏览器工作标签页标题")
         act_tab_title.setCheckable(True)
         act_tab_title.setChecked(self.settings.read_browser_titles)
@@ -1211,9 +1233,10 @@ class FocusStagePillWindow(QWidget):
 
     def _on_engine_started(self, engine: FocusStageEngine) -> None:
         try:
-            # Apply privacy preferences BEFORE opening streams/monitors so mic stays closed if disabled
-            engine.voice_monitor.set_mic_vad_enabled(self.settings.mic_vad_enabled)
+            # Apply privacy & flow preferences BEFORE opening streams/monitors so mic stays closed if disabled
+            engine.voice_monitor.set_mic_vad_mode(self.settings.mic_vad_mode)
             engine.focus_monitor.set_read_browser_titles(self.settings.read_browser_titles)
+            engine.focus_monitor.set_pace(self.settings.focus_pace)
             # Open WASAPI audio streams on the permanent Qt Main Thread so COM apartment stays alive!
             engine.start_streams(status_cb=self._on_starter_status)
             pkey = self.settings.preset_key if self.settings.preset_key in PRESETS else "2"
@@ -1419,17 +1442,23 @@ class FocusStagePillWindow(QWidget):
             self._auto_recover_pending = not ok
             self._sync_ui_from_engine()
 
-    def _toggle_mic_vad(self, checked: bool) -> None:
-        self.settings.mic_vad_enabled = bool(checked)
+    def _select_mic_vad_mode(self, mode: str) -> None:
+        self.settings.mic_vad_mode = mode if mode in ("call_only", "off", "always") else "call_only"
         self.settings.save()
         if self.engine is not None:
-            self.engine.voice_monitor.set_mic_vad_enabled(self.settings.mic_vad_enabled)
+            self.engine.voice_monitor.set_mic_vad_mode(self.settings.mic_vad_mode)
 
     def _toggle_browser_titles(self, checked: bool) -> None:
         self.settings.read_browser_titles = bool(checked)
         self.settings.save()
         if self.engine is not None:
             self.engine.focus_monitor.set_read_browser_titles(self.settings.read_browser_titles)
+
+    def _select_focus_pace(self, pace: str) -> None:
+        self.settings.focus_pace = "fast" if pace == "fast" else "gentle"
+        self.settings.save()
+        if self.engine is not None:
+            self.engine.focus_monitor.set_pace(self.settings.focus_pace)
 
     def _check_audio_device_health(self) -> None:
         """Auto-recover from Bluetooth disconnect/reconnect or default playback switch (<0.3s, no GPU reload)."""
@@ -1519,7 +1548,7 @@ class FocusStagePillWindow(QWidget):
             color_hex, fast, hint = "#9A8B7A", False, (f"♪ {track_short} · 已暂停" if track_short else "静音节能休眠 · 等待音乐播放")
         elif pkey == "4":
             color_hex, fast = "#8B4553", False
-            tag = f"退远 {int(f.effective_amount * 100)}%" if f.effective_amount >= 0.12 else "双开待命"
+            tag = f"{f.context_label} · 退远 {int(round(f.effective_amount * 100))}%" if f.effective_amount >= 0.06 else "双开待命"
             hint = f"♪ {track_short} · {tag}" if track_short else f"双开 · {tag} / 说话 20ms 消原唱"
         elif f.enabled and f.effective_amount >= 0.12:
             color_hex, fast = "#B85D3B", False
@@ -1583,17 +1612,23 @@ class FocusStagePillWindow(QWidget):
                 src = "你在说话" if v.mic_speaking else (v.remote_app_name or "语音防抖")
                 self.lbl_live_status.setText(f"20ms 消原唱触发中 · {src}")
             elif pkey == "4":
-                if f.effective_amount >= 0.10:
+                if f.effective_amount >= 0.06:
                     self.lbl_live_status.setText(
-                        f"双开自动感知 · 退远 {int(f.effective_amount * 100)}% / 上限 {int(f.depth * 100)}%"
+                        f"{f.context_label} · 退远 {int(round(f.effective_amount * 100))}% / 上限 {int(round(f.depth * 100))}%"
                     )
                 else:
-                    self.lbl_live_status.setText("双开待命 · 干活自动退远，开口 20ms 消原唱")
+                    self.lbl_live_status.setText("双开待命 · 按工作强度润物细无声调节，开口 20ms 消原唱")
             elif f.enabled:
                 self.lbl_live_status.setText(f"专注常驻 · 主唱已退远 {int(f.effective_amount * 100)}%")
             elif v.enabled:
-                mic_info = f"麦克风 {v.mic_db:.0f} dB" if v.mic_open else "仅语音软件电平监听"
-                self.lbl_live_status.setText(f"连麦原声待命 · {mic_info}")
+                if v.mic_open:
+                    call_tag = f"通话中({v.call_app_name.removesuffix('.exe')}) · " if v.call_active else ""
+                    mic_info = f"{call_tag}麦克风 {v.mic_db:.0f} dB"
+                elif v.mic_vad_mode == "call_only":
+                    mic_info = "物理麦已关（通话时自动开，零误触）"
+                else:
+                    mic_info = "仅语音软件电平监听（已禁用物理麦）"
+                self.lbl_live_status.setText(f"连麦待命 · {mic_info}")
             elif m["midnight"] > 0.1:
                 self.lbl_live_status.setText("深夜护耳已开启 · 柔化高频与重鼓")
             else:
