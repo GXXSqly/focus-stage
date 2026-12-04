@@ -424,6 +424,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         input_device_spec=args.input,
         output_device_spec=args.output,
         mic_keyword=args.mic,
+        capture_mode=args.capture,
+        capture_process_name=args.process,
         input_file=args.file,
         loop_file=not args.no_loop,
     )
@@ -562,7 +564,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="延迟档位：fast(~0.6s) / balanced(默认 ~0.85s) / studio(~1.4s)",
     )
     p_run.add_argument("--context", type=float, default=None, help="手动指定历史上下文窗口秒数")
-    p_run.add_argument("--input", default=None, help="音乐采集设备 ID 或名称（默认 CABLE Output）")
+    p_run.add_argument(
+        "--capture",
+        default="process",
+        choices=["process", "vbcable"],
+        help="抓取模式：process(默认免驱动单进程直抓) / vbcable(传统虚拟声卡)",
+    )
+    p_run.add_argument("--process", default=None, help="单进程直抓目标程序名（例如 qqmusic.exe / spotify.exe，默认自动识别）")
+    p_run.add_argument("--input", default=None, help="手动指定音乐采集设备 ID 或名称")
     p_run.add_argument("--output", default=None, help="播放输出设备 ID 或名称（默认蓝牙耳机/扬声器）")
     p_run.add_argument("--mic", default=None, help="连麦检测麦克风名称关键字（默认自动选 Realtek 麦克风阵列）")
     p_run.add_argument("--file", default=None, help="改用本地音频文件模拟实时流")

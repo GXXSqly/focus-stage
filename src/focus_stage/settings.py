@@ -25,6 +25,9 @@ class UserSettings:
     window_y: Optional[int] = None
     output_device_keyword: Optional[str] = None
     mic_keyword: Optional[str] = None
+    # v0.2 zero-driver single-process capture ("process" = WASAPI Process Loopback, "vbcable" = legacy VB-Cable)
+    capture_mode: str = "process"
+    capture_process_name: Optional[str] = None
     # Privacy controls
     mic_vad_enabled: bool = True         # Allow lazy built-in mic VAD during Voice/Dual modes
     read_browser_titles: bool = True     # Optional browser tab title matching in Dual auto-focus mode

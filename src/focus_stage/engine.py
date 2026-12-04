@@ -26,6 +26,11 @@ from focus_stage.audio_devices import (
 from focus_stage.focus_monitor import FocusMonitor
 from focus_stage.media_monitor import MediaMonitor, MediaSnapshot
 from focus_stage.mixer import MixPreset, RealtimeStemMixer
+from focus_stage.process_loopback import (
+    ProcessLoopbackStream,
+    check_echo_risk,
+    is_process_loopback_supported,
+)
 from focus_stage.ring_buffer import MultiStemRingBuffer, StereoRingBuffer
 from focus_stage.separator import StreamingConfig, StreamingDemucsSeparator
 from focus_stage.voice_monitor import VoiceActivityMonitor
@@ -49,6 +54,9 @@ def detect_gpu_short_name() -> str:
 class EngineTelemetry:
     running: bool = False
     mode: str = "live"
+    capture_mode: str = "process"
+    capture_target: str = ""
+    echo_warning: str = ""
     model_name: str = "roformer"
     input_device: str = ""
     output_device: str = ""
@@ -81,6 +89,8 @@ class FocusStageEngine:
         input_device_spec: str | int | None = None,
         output_device_spec: str | int | None = None,
         mic_keyword: str | None = None,
+        capture_mode: str = "process",
+        capture_process_name: str | None = None,
         input_file: str | None = None,
         loop_file: bool = True,
         block_size: int = 960,
@@ -92,6 +102,8 @@ class FocusStageEngine:
         self.input_device_spec = input_device_spec
         self.output_device_spec = output_device_spec
         self.mic_keyword = mic_keyword
+        self.capture_mode = capture_mode if capture_mode in ("process", "vbcable") else "process"
+        self.capture_process_name = capture_process_name
         self.input_file = input_file
         self.loop_file = loop_file
         self.block_size = int(block_size)
@@ -110,6 +122,7 @@ class FocusStageEngine:
         self._file_feeder_thread: Optional[threading.Thread] = None
         self._in_stream: Optional[sd.InputStream] = None
         self._out_stream: Optional[sd.OutputStream] = None
+        self._loopback_stream: Optional[ProcessLoopbackStream] = None
 
         self._in_ring_model: Optional[StereoRingBuffer] = None
         self._out_ring_stems: Optional[MultiStemRingBuffer] = None
@@ -153,7 +166,22 @@ class FocusStageEngine:
             t.out_underruns = self._out_ring_stems.underruns
             t.out_overruns = self._out_ring_stems.overruns
             t.out_buffer_ms = (self._out_ring_stems.available / max(t.output_sr, 1)) * 1000.0
+        if self._loopback_stream is not None:
+            cur = self._loopback_stream.current_process
+            t.capture_target = cur.display_name if cur is not None else "等待播放器..."
+            t.echo_warning = check_echo_risk(cur, self.active_output_id, self.active_output_name)
+            lb_err = self._loopback_stream.last_error
+            if lb_err and not t.last_error:
+                t.last_error = lb_err
         return t
+
+    def _use_process_loopback(self) -> bool:
+        return (
+            self.input_file is None
+            and self.input_device_spec is None
+            and self.capture_mode == "process"
+            and is_process_loopback_supported()
+        )
 
     def _resolve_devices(self) -> tuple[Optional[AudioDeviceInfo], AudioDeviceInfo]:
         if self.output_device_spec is not None:
@@ -163,7 +191,7 @@ class FocusStageEngine:
             if out_dev is None:
                 raise RuntimeError("未找到可用的立体声输出设备（耳机/扬声器）")
 
-        if self.input_file is not None:
+        if self.input_file is not None or self._use_process_loopback():
             return None, out_dev
 
         if self.input_device_spec is not None:
@@ -173,8 +201,7 @@ class FocusStageEngine:
             if in_dev is None:
                 raise RuntimeError(
                     "未检测到 VB-Cable 虚拟声卡（CABLE Output）。\n"
-                    "请前往 VB-Audio 官网 (https://vb-audio.com/Cable/) 下载并安装 VB-Cable，\n"
-                    "或使用 --file <音频路径> 先用本地音频测试实时分轨。"
+                    "建议改用免驱动「单进程直抓」模式，或前往 VB-Audio 官网 (https://vb-audio.com/Cable/) 安装 VB-Cable。"
                 )
         return in_dev, out_dev
 
@@ -207,10 +234,17 @@ class FocusStageEngine:
         return False
 
     def _stop_audio_io_only(self) -> None:
-        """Stop WASAPI input/output streams & worker threads while keeping GPU model loaded."""
+        """Stop WASAPI input/output streams, Process Loopback & worker threads while keeping GPU model loaded."""
         self._stop_event.set()
         self._new_audio_event.set()
         self.voice_monitor.pause_mic_for_portaudio_refresh()
+
+        if self._loopback_stream is not None:
+            try:
+                self._loopback_stream.stop()
+            except Exception:
+                pass
+            self._loopback_stream = None
 
         for stream in (self._in_stream, self._out_stream):
             if stream is not None:
@@ -232,18 +266,22 @@ class FocusStageEngine:
         self,
         output_device_spec: str | int | None = None,
         update_spec: bool = False,
+        capture_mode: str | None = None,
+        capture_process_name: str | None = None,
+        update_capture: bool = False,
         status_cb=None,
     ) -> bool:
-        """Refresh PortAudio & re-open WASAPI streams on the Main Thread (<0.3s, NO GPU reload!).
-
-        Recovers seamlessly from Bluetooth disconnect/reconnect or Windows default-device changes.
-        """
+        """Refresh PortAudio & re-open WASAPI / Process Loopback streams on the Main Thread (<0.3s, NO GPU reload!)."""
         if self.separator is None:
             return False
         with self._stream_op_lock:
             prev_mixer_snap = self.mixer.snapshot() if self.mixer is not None else None
             if update_spec:
                 self.output_device_spec = output_device_spec
+            if update_capture:
+                if capture_mode in ("process", "vbcable"):
+                    self.capture_mode = capture_mode
+                self.capture_process_name = capture_process_name
 
             self._stop_audio_io_only()
             refresh_audio_devices()
@@ -291,16 +329,25 @@ class FocusStageEngine:
         model_sr = self.separator.samplerate
         out_sr = out_dev.default_samplerate
 
+        use_loopback = self._use_process_loopback()
         if self.input_file is not None:
             info = sf.info(self.input_file)
             in_sr = int(info.samplerate)
             in_name = f"本地文件: {self.input_file}"
             mode = "file"
+            cap_mode = "file"
+        elif use_loopback:
+            in_sr = 48000
+            target_lbl = self.capture_process_name or "自动识别播放器"
+            in_name = f"WASAPI 单进程直抓 ({target_lbl})"
+            mode = "live"
+            cap_mode = "process"
         else:
             assert in_dev is not None
             in_sr = in_dev.default_samplerate
             in_name = f"[{in_dev.index}] {in_dev.name} ({in_dev.hostapi_name})"
             mode = "live"
+            cap_mode = "vbcable"
 
         self.mixer = RealtimeStemMixer(samplerate=out_sr, smooth_ms=18.0)
 
@@ -335,6 +382,8 @@ class FocusStageEngine:
             self._telemetry = EngineTelemetry(
                 running=True,
                 mode=mode,
+                capture_mode=cap_mode,
+                capture_target=self.capture_process_name or ("自动识别" if cap_mode == "process" else "VB-Cable"),
                 model_name=self.streaming_config.model_name,
                 input_device=in_name,
                 output_device=f"[{out_dev.index}] {out_dev.name} ({out_dev.hostapi_name})",
@@ -387,6 +436,13 @@ class FocusStageEngine:
                 daemon=True,
             )
             self._file_feeder_thread.start()
+        elif use_loopback:
+            self._loopback_stream = ProcessLoopbackStream(
+                on_audio=self._ingest_stereo_block,
+                preferred_process_name=self.capture_process_name,
+                samplerate=in_sr,
+            )
+            self._loopback_stream.start()
         else:
             assert in_dev is not None
             in_block = int(round(self.block_size * (in_sr / out_sr)))
@@ -415,6 +471,13 @@ class FocusStageEngine:
         self.focus_monitor.stop()
         self.voice_monitor.stop()
         self.media_monitor.stop()
+
+        if self._loopback_stream is not None:
+            try:
+                self._loopback_stream.stop()
+            except Exception:
+                pass
+            self._loopback_stream = None
 
         for stream in (self._in_stream, self._out_stream):
             if stream is not None:

@@ -46,6 +46,11 @@ from focus_stage.audio_devices import (
 from focus_stage.engine import FocusStageEngine, detect_gpu_short_name
 from focus_stage.hotkeys import WindowsGlobalHotkeyListener
 from focus_stage.mixer import PRESETS
+from focus_stage.process_loopback import (
+    KNOWN_PLAYER_LABELS,
+    is_process_loopback_supported,
+    list_capturable_audio_processes,
+)
 from focus_stage.separator import StreamingConfig
 from focus_stage.settings import UserSettings
 from focus_stage.system_integration import (
@@ -371,6 +376,8 @@ class _EngineStarterThread(QThread):
                 streaming_config=cfg,
                 output_device_spec=self._settings.output_device_keyword,
                 mic_keyword=self._settings.mic_keyword,
+                capture_mode=self._settings.capture_mode,
+                capture_process_name=self._settings.capture_process_name,
             )
             # Load & warm up CUDA GPU model in background QThread; WASAPI streams open on Qt Main Thread!
             engine.prepare_model(status_cb=lambda msg: self.status_message.emit(msg))
@@ -503,6 +510,12 @@ class FocusStagePillWindow(QWidget):
         self.lbl_mic_warn.setVisible(False)
         d_lay.addWidget(self.lbl_mic_warn)
 
+        self.lbl_echo_warn = QLabel("")
+        self.lbl_echo_warn.setObjectName("warnBanner")
+        self.lbl_echo_warn.setWordWrap(True)
+        self.lbl_echo_warn.setVisible(False)
+        d_lay.addWidget(self.lbl_echo_warn)
+
         # Vintage editorial Now-Playing + minimal media transport bar (SMTC linked)
         np_row = QHBoxLayout()
         np_row.setSpacing(4)
@@ -584,19 +597,28 @@ class FocusStagePillWindow(QWidget):
         st_row.addWidget(self.bar_focus)
         d_lay.addLayout(st_row)
 
-        # Row 1: Pure Accomp / Pure Vocals / Warm Paper Tone switcher
+        # Row 1: Capture Source / Pure Accomp / Pure Vocals / Warm Paper Tone switcher
         chip_row1 = QHBoxLayout()
         chip_row1.setSpacing(6)
 
-        self.btn_ktv = QPushButton("纯伴奏 KTV")
+        self.btn_source_chip = QPushButton()
+        self.btn_source_chip.setObjectName("chipMenuBtn")
+        self.btn_source_chip.setCursor(Qt.PointingHandCursor)
+        self.btn_source_chip.setToolTip("选择音频抓取方式：免 VB-Cable 单进程直抓 / 指定播放器 / VB-Cable")
+        self.btn_source_chip.clicked.connect(self._popup_source_menu)
+        chip_row1.addWidget(self.btn_source_chip, 1)
+
+        self.btn_ktv = QPushButton("纯伴奏")
         self.btn_ktv.setObjectName("chipBtn")
         self.btn_ktv.setCursor(Qt.PointingHandCursor)
+        self.btn_ktv.setToolTip("纯伴奏 KTV 模式 (Ctrl+Alt+6)")
         self.btn_ktv.clicked.connect(lambda: self._on_mode_clicked("6"))
         chip_row1.addWidget(self.btn_ktv)
 
-        self.btn_acapella = QPushButton("仅听纯人声")
+        self.btn_acapella = QPushButton("纯人声")
         self.btn_acapella.setObjectName("chipBtn")
         self.btn_acapella.setCursor(Qt.PointingHandCursor)
+        self.btn_acapella.setToolTip("仅听纯人声模式 (Ctrl+Alt+7)")
         self.btn_acapella.clicked.connect(lambda: self._on_mode_clicked("7"))
         chip_row1.addWidget(self.btn_acapella)
 
@@ -980,6 +1002,9 @@ class FocusStagePillWindow(QWidget):
         act_bp.triggered.connect(lambda: self._on_mode_clicked("b"))
         self.tray_menu.addSeparator()
 
+        src_menu = self.tray_menu.addMenu("抓取音源（免 VB-Cable）")
+        self._populate_source_menu(src_menu)
+
         m_menu = self.tray_menu.addMenu("分轨引擎")
         m_grp = QActionGroup(m_menu)
         for m_id, _, m_full in MODEL_LABELS:
@@ -1044,7 +1069,19 @@ class FocusStagePillWindow(QWidget):
             if d.max_output_channels >= 2 and not d.is_vbcable_output and not d.is_hands_free
         ]
 
-    def _refresh_chip_labels(self) -> None:
+    def _refresh_chip_labels(self, live_target: str = "") -> None:
+        if self.settings.capture_mode == "vbcable" or not is_process_loopback_supported():
+            self.btn_source_chip.setText("VB-Cable ▾")
+        elif self.settings.capture_process_name:
+            disp = KNOWN_PLAYER_LABELS.get(
+                self.settings.capture_process_name.lower(),
+                self.settings.capture_process_name.removesuffix(".exe"),
+            )
+            self.btn_source_chip.setText(f"直抓: {disp[:8]} ▾")
+        else:
+            lbl = live_target[:8] if (live_target and live_target != "自动识别") else "自动直抓"
+            self.btn_source_chip.setText(f"{lbl} ▾")
+
         m_short = next((s for mid, s, _ in MODEL_LABELS if mid == self.settings.model_name), self.settings.model_name)
         self.btn_model_chip.setText(f"{m_short} ▾")
         self.btn_latency_chip.setText("极速 ~0.8s ▾" if self.settings.latency == "fast" else "均衡 ~1.0s ▾")
@@ -1053,6 +1090,60 @@ class FocusStagePillWindow(QWidget):
             self.btn_output_chip.setText(f"{short[:14]} ▾")
         else:
             self.btn_output_chip.setText("自动耳机 ▾")
+
+    def _populate_source_menu(self, menu: QMenu) -> None:
+        grp = QActionGroup(menu)
+        supported = is_process_loopback_supported()
+        if supported:
+            a_auto = menu.addAction("自动识别音乐软件（免 VB-Cable · 推荐）")
+            a_auto.setCheckable(True)
+            a_auto.setChecked(self.settings.capture_mode == "process" and self.settings.capture_process_name is None)
+            a_auto.triggered.connect(lambda: self._select_capture_source("process", None))
+            grp.addAction(a_auto)
+
+            procs = list_capturable_audio_processes()
+            if procs:
+                menu.addSeparator()
+                for proc in procs[:10]:
+                    tag = " · 播放中" if proc.is_active_audio else ""
+                    a = menu.addAction(f"直抓：{proc.display_name}{tag}")
+                    a.setCheckable(True)
+                    a.setChecked(
+                        self.settings.capture_mode == "process"
+                        and (self.settings.capture_process_name or "").lower() == proc.name
+                    )
+                    a.triggered.connect(lambda checked=False, nm=proc.name: self._select_capture_source("process", nm))
+                    grp.addAction(a)
+            menu.addSeparator()
+
+        a_vb = menu.addAction("VB-Cable 虚拟声卡（传统兼容模式）")
+        a_vb.setCheckable(True)
+        a_vb.setChecked(self.settings.capture_mode == "vbcable" or not supported)
+        a_vb.triggered.connect(lambda: self._select_capture_source("vbcable", None))
+        grp.addAction(a_vb)
+
+    def _popup_source_menu(self) -> None:
+        menu = QMenu(self)
+        self._populate_source_menu(menu)
+        menu.exec(self.btn_source_chip.mapToGlobal(QPoint(0, self.btn_source_chip.height() + 4)))
+
+    def _select_capture_source(self, mode: str, proc_name: Optional[str]) -> None:
+        if mode == self.settings.capture_mode and proc_name == self.settings.capture_process_name:
+            return
+        self.settings.capture_mode = mode
+        self.settings.capture_process_name = proc_name
+        self.settings.save()
+        self._refresh_chip_labels()
+        if self.engine is not None and not self._engine_loading:
+            ok = self.engine.hot_swap_audio_streams(
+                capture_mode=mode,
+                capture_process_name=proc_name,
+                update_capture=True,
+            )
+            self._auto_recover_pending = not ok
+            self._sync_ui_from_engine()
+        else:
+            self._start_or_reload_engine()
 
     def _popup_model_menu(self) -> None:
         menu = QMenu(self)
@@ -1459,9 +1550,21 @@ class FocusStagePillWindow(QWidget):
             self.compact_hint.setText(hint)
 
         if self.drawer.isVisible():
+            resized = False
             if self.lbl_mic_warn.isVisible() != v.vbcable_default_mic_warn:
                 self.lbl_mic_warn.setVisible(v.vbcable_default_mic_warn)
+                resized = True
+            has_echo = bool(t.echo_warning)
+            if self.lbl_echo_warn.isVisible() != has_echo:
+                self.lbl_echo_warn.setVisible(has_echo)
+                resized = True
+            if has_echo:
+                self.lbl_echo_warn.setText(t.echo_warning)
+            if resized:
                 self.adjustSize()
+
+            if t.capture_mode == "process" and self.settings.capture_process_name is None:
+                self._refresh_chip_labels(live_target=t.capture_target)
 
             # Update Now-Playing bar & play/pause icon
             if ms.has_track:

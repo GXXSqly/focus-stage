@@ -84,7 +84,7 @@
 
 ```mermaid
 flowchart LR
-    A["任意音乐播放器<br/>QQ音乐 / 网易云 / Spotify"] --> B["VB-CABLE 虚拟声卡<br/>CABLE Input → Output"]
+    A["任意音乐播放器<br/>QQ音乐 / 网易云 / Spotify / 浏览器"] --> B["Windows 原生单进程直抓<br/>WASAPI Process Loopback（免装驱动）"]
     B --> C["FocusStage 本地 GPU 实时分轨<br/>Mel-Band RoFormer / SCNet-Large"]
     D["隐私感知模块<br/>前台窗口 + 20ms 语音电平"] -.-> E["20ms 实时混音器<br/>大厅推远 · 只消原唱 · 深夜护耳"]
     C --> E
@@ -96,20 +96,13 @@ flowchart LR
 ## 🚀 快速开始
 
 ### 运行要求
-- **操作系统**：Windows 10 / 11（64 位）
+- **操作系统**：Windows 10 (2004+) / Windows 11（64 位）
 - **显卡**：NVIDIA CUDA 显卡（推荐 6 GB+ 显存，如 RTX 3060 / 4060 / 4070 / 5060 等；CUDA 12.8 需驱动 `>= 570`）
-- **虚拟声卡**：[VB-CABLE Virtual Audio Device](https://vb-audio.com/Cable/)（由 VB-Audio Software 提供的免费 Donationware，请前往官网下载安装）
+- **虚拟声卡**：**默认无需安装！**（v0.2 原生支持 Windows 单进程直抓；同时完整保留 [VB-CABLE](https://vb-audio.com/Cable/) 传统兼容模式）
 
 ### 3 步上手
 
-**第 1 步：配置音频路由（VB-CABLE）**
-1. 前往 [VB-Audio 官网](https://vb-audio.com/Cable/) 下载并解压 `VBCABLE_Driver_Pack`，右键以管理员身份运行 `VBCABLE_Setup_x64.exe` 安装（建议重启一次电脑）。
-2. 在音乐播放器内（或在 Windows「音量合成器」中单独为播放器）将**输出设备**设为 `CABLE Input (VB-Audio Virtual Cable)`。
-
-> [!IMPORTANT]
-> 安装 VB-CABLE 后，请检查 **Windows 设置 → 系统 → 声音 → 输入**，确保系统默认麦克风仍是你原本的麦克风（如 Realtek 麦克风阵列），不要停留在 `CABLE Output`。
-
-**第 2 步：克隆项目并自动安装环境（推荐 [`uv`](https://docs.astral.sh/uv/)）**
+**第 1 步：克隆项目并自动安装环境（推荐 [`uv`](https://docs.astral.sh/uv/)）**
 ```powershell
 git clone https://github.com/GXXSqly/focus-stage.git
 cd focus-stage
@@ -121,8 +114,15 @@ uv sync
 .venv\Scripts\python.exe tools\download_models.py roformer scnet
 ```
 
+**第 2 步：配置播放器防回音输出（免 VB-Cable）**
+- 戴上耳机后，打开音乐播放器（QQ 音乐 / 网易云 / Spotify 等），在播放器设置或 **Windows 音量合成器** 中，将其输出指向电脑上**未在使用的副输出端**（例如已静音的笔记本自带 `扬声器 (Realtek)` 或显示器音频；若之前装过 VB-CABLE 指向 `CABLE Input` 亦可直接沿用）。
+- FocusStage 会自动单进程直抓该播放器（哪怕副扬声器已硬件静音也能抓到 100% 满音量！），再把分轨后的声音无回音地送到你的耳机。
+
+> [!TIP]
+> 如果播放器与耳机共用同一未静音输出端，FocusStage 面板会自动弹出温和的防回音提示，随时指引你一键切换。
+
 **第 3 步：启动 FocusStage**
-- **桌面悬浮条（推荐）**：直接双击项目根目录的 `FocusStage.vbs`（无黑框启动），右键右下角托盘图标可一键创建桌面快捷方式或开启开机自启。
+- **桌面悬浮条（推荐）**：直接双击项目根目录的 `FocusStage.vbs`（无黑框启动），在展开面板或托盘 **「抓取音源」** 中可随时切换自动识别 / 指定任意播放器 / VB-Cable 模式。
 - 或在终端运行：
   ```powershell
   .venv\Scripts\pythonw.exe -m focus_stage.gui
@@ -136,8 +136,7 @@ uv sync
 > **源码级可验证的 100% 本地离线**：除首次手动执行 `tools/download_models.py` 下载开源模型外，`src/focus_stage/` 中**没有任何网络请求库或遥测代码**。你甚至可以用 Windows 防火墙彻底断掉 FocusStage 的网络权限，所有功能 100% 正常运行。
 
 - **零键盘监听**：专注自动感知仅调用 Windows `GetLastInputInfo()` 获取系统空闲时间戳 + 前台程序名，**零键盘钩子、零 `GetAsyncKeyState` 轮询**，从系统 API 层面不可能得知按了什么键；托盘「隐私控制」中还可一键关闭浏览器标题读取。
-- **物理麦克风按需开启（Lazy Open）**：仅在切换至「连麦 / 双开」模式时才打开内置物理麦克风，切回「原声 / 专注 / 深夜 / 直通」立即关闭释放硬件；且仅在内存中计算人声频段能量（dB），**绝不录音、绝不转文字**；也可在托盘中彻底禁用物理麦（仅靠语音软件电平触发）。
-- **为什么原声/专注时任务栏仍亮麦克风图标？** Windows 将所有 WASAPI 采集端（含虚拟声卡 `CABLE Output`）统一归为系统「麦克风」指示灯，你的物理麦克风实际上已彻底关闭。完整 API 清单与一键源码自检命令详见 [**PRIVACY.md**](PRIVACY.md)。
+- **物理麦克风按需开启（Lazy Open）**：仅在切换至「连麦 / 双开」模式时才打开内置物理麦克风，切回「原声 / 专注 / 深夜 / 直通」立即关闭释放硬件；且默认使用 Windows 原生单进程直抓（不占用录音端），**非连麦模式下 Windows 任务栏彻底不亮麦克风图标**！仅在内存计算人声频段能量，**绝不录音、绝不转文字**；也可在托盘中彻底禁用物理麦。完整 API 清单与一键源码自检命令详见 [**PRIVACY.md**](PRIVACY.md)。
 
 ---
 
@@ -185,8 +184,8 @@ uv sync
 
 ## 🗺️ Roadmap
 
-- [ ] **v0.2 免虚拟声卡抓取**：接入 Windows 10/11 原生 `WASAPI Process Loopback`，无需手动安装 VB-CABLE 即可直接捕获指定音乐播放器进程（同时消除非连麦模式下的任务栏麦克风图标）。
-- [ ] **v0.2 超低延迟流式模型**：探索 `< 200 ms` 因果流式架构，进一步降低切歌与视频同步延迟。
+- [x] **v0.2 免虚拟声卡单进程直抓**：已接入 Windows 10/11 原生 `WASAPI Process Loopback`，无需 VB-CABLE 即可捕获指定播放器，且非连麦模式彻底消除任务栏麦克风图标。
+- [ ] **v0.3 超低延迟流式模型**：探索 `< 200 ms` 因果流式架构，进一步降低切歌与视频同步延迟。
 - [ ] **v0.3 跨显卡推理支持**：探索 DirectML / ONNX 后端，支持非 NVIDIA 显卡设备。
 
 ---

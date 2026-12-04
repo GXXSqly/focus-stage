@@ -1,6 +1,6 @@
 [project]
 name = "focus-stage"
-version = "0.1.0"
+version = "0.2.0"
 description = "100% local real-time GPU music stem separation & focus/voice-chat desktop companion for Windows"
 readme = "README.md"
 license = { text = "MIT" }

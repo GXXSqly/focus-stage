@@ -84,7 +84,7 @@
 
 ```mermaid
 flowchart LR
-    A["Any Music Player<br/>Spotify / QQ Music / Browser"] --> B["VB-CABLE Virtual Audio<br/>CABLE Input → Output"]
+    A["Any Music Player<br/>Spotify / QQ Music / Browser"] --> B["Native Process Loopback<br/>Zero Virtual Cable Driver Needed"]
     B --> C["Local CUDA GPU Separation<br/>Mel-Band RoFormer / SCNet-Large"]
     D["Privacy-First Monitors<br/>Active App + 20ms Voice Meters"] -.-> E["20ms Real-Time Mixer<br/>Focus Hall · Vocal Duck · Ear-Care"]
     C --> E
@@ -96,20 +96,13 @@ flowchart LR
 ## 🚀 Quick Start
 
 ### System Requirements
-- **OS**: Windows 10 / 11 (64-bit)
+- **OS**: Windows 10 (2004+) / Windows 11 (64-bit)
 - **GPU**: NVIDIA CUDA GPU (6 GB+ VRAM recommended, e.g. RTX 3060 / 4060 / 4070 / 5060; NVIDIA Driver `>= 570` for CUDA 12.8)
-- **Virtual Audio Cable**: [VB-CABLE Virtual Audio Device](https://vb-audio.com/Cable/) (Donationware by VB-Audio Software — download from the official site)
+- **Virtual Audio Cable**: **Not required by default!** (v0.2 uses native Windows WASAPI Process Loopback; optional [VB-CABLE](https://vb-audio.com/Cable/) mode remains available as a fallback)
 
 ### 3-Step Setup
 
-**Step 1: Route Your Music Player via VB-CABLE**
-1. Download and install VB-CABLE from the [official VB-Audio page](https://vb-audio.com/Cable/) (run `VBCABLE_Setup_x64.exe` as Administrator and reboot).
-2. Set your music player's output device (or per-app output in Windows Volume Mixer) to `CABLE Input (VB-Audio Virtual Cable)`.
-
-> [!IMPORTANT]
-> After installing VB-CABLE, verify in **Windows Settings → System → Sound → Input** that your default microphone remains your real microphone (e.g., Realtek Microphone Array), NOT `CABLE Output`.
-
-**Step 2: Install Environment & Download Open-Source Checkpoints (using [`uv`](https://docs.astral.sh/uv/))**
+**Step 1: Install Environment & Download Open-Source Checkpoints (using [`uv`](https://docs.astral.sh/uv/))**
 ```powershell
 git clone https://github.com/GXXSqly/focus-stage.git
 cd focus-stage
@@ -121,12 +114,16 @@ uv sync
 .venv\Scripts\python.exe tools\download_models.py roformer scnet
 ```
 
+**Step 2: Echo-Free Routing (Zero VB-CABLE Needed)**
+- While listening on headphones, point your music player (in player settings or **Windows Volume Mixer**) to an unused, **hardware-muted** secondary output endpoint (such as your muted laptop speakers or monitor HDMI audio — or `CABLE Input` if you already use VB-CABLE).
+- Native `WASAPI Process Loopback` captures 100% full-volume audio upstream of endpoint mute, so FocusStage outputs crystal-clear separated audio to your headphones with **zero double echo** and **zero taskbar microphone indicator**!
+
 **Step 3: Launch FocusStage**
 - **Desktop Floating Capsule (Recommended)**: Double-click `FocusStage.vbs` (console-free) or run:
   ```powershell
   .venv\Scripts\pythonw.exe -m focus_stage.gui
   ```
-- Right-click the system tray vinyl icon to create a Desktop shortcut or toggle Launch on Startup.
+- Switch capture sources (`Auto Player` / specific app / `VB-CABLE`) anytime in under 0.3s from the drawer or tray menu without reloading the GPU model.
 
 ---
 
@@ -136,8 +133,7 @@ uv sync
 > **100% Verifiably Local & Offline**: Outside the one-time model downloader (`tools/download_models.py`), `src/focus_stage/` contains **zero** network client libraries and **zero** telemetry. You can block FocusStage in Windows Firewall completely and every feature keeps working identically.
 
 - **Zero Keylogging**: Auto-focus uses Windows `GetLastInputInfo()` (returns only an opaque OS idle timestamp) + foreground process name — **zero keyboard hooks, zero `GetAsyncKeyState` polling**. Browser tab title keyword matching can also be disabled with one click in the tray menu.
-- **Lazy Physical Microphone Access**: Your built-in microphone is **only opened in Voice / Dual modes** and immediately closed when switching to Original / Focus / Midnight / Bypass. Only a scalar energy level (dB) is computed in RAM — **never recorded, never transcribed**. You can also disable mic VAD entirely and rely purely on meeting app peak meters.
-- **Note on the Windows Taskbar Mic Indicator**: Windows marks *all* WASAPI capture endpoints — including `CABLE Output` — under the system Microphone indicator while capturing music. Your physical microphone is closed in non-voice modes. See [**PRIVACY.md**](PRIVACY.md) for the full Windows API audit table and 1-line verification command.
+- **Lazy Physical Microphone Access & Zero Idle Mic Indicator**: With v0.2 native Process Loopback capture, **no Windows taskbar microphone icon appears in Original / Focus / Midnight / Bypass modes**. Your physical microphone is only opened in Voice / Dual modes, computes only a scalar energy level (dB) in RAM (**never recorded, never transcribed**), and can be disabled completely in tray Privacy Controls. See [**PRIVACY.md**](PRIVACY.md) for the full Windows API audit table.
 
 ---
 
@@ -185,8 +181,8 @@ uv sync
 
 ## 🗺️ Roadmap
 
-- [ ] **v0.2 Zero-Driver Capture**: Native Windows 10/11 `WASAPI Process Loopback` to capture target music players directly without VB-CABLE (also eliminating the Windows mic indicator in non-voice modes).
-- [ ] **v0.2 Ultra-Low-Latency Streaming**: Explore `< 200 ms` causal streaming vocal models.
+- [x] **v0.2 Zero-Driver Capture**: Native Windows 10/11 `WASAPI Process Loopback` captures target music players without VB-CABLE and eliminates the Windows mic indicator in non-voice modes.
+- [ ] **v0.3 Ultra-Low-Latency Streaming**: Explore `< 200 ms` causal streaming vocal models.
 - [ ] **v0.3 Broader GPU Support**: DirectML / ONNX runtime exploration for non-NVIDIA GPUs.
 
 ---
