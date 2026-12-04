@@ -5,8 +5,8 @@
 <h1>FocusStage</h1>
 
 <p>
-  <strong>Turn Any Live Streaming Song Into Your Dynamic Focus &amp; Voice-Chat Companion</strong><br />
-  <sub>100% Local Real-Time GPU Vocal Separation · Distant-Hall Focus Mode · 20ms Vocal-Only Ducking</sub>
+  <strong>Real-Time Local GPU Vocal Separation Companion for Windows</strong><br />
+  <sub>Keep your music playing — gently recede vocals while working, or duck only vocals in 20ms during calls &amp; meetings</sub>
 </p>
 
 <p>
