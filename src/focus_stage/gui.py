@@ -40,7 +40,10 @@ from PySide6.QtWidgets import (
 
 from focus_stage.audio_devices import (
     AudioDeviceInfo,
+    _is_bluetooth_hint,
+    get_live_active_output_endpoints,
     get_live_default_output_endpoint,
+    is_safe_playback_endpoint_name,
     list_audio_devices,
 )
 from focus_stage.engine import FocusStageEngine, detect_gpu_short_name
@@ -406,6 +409,9 @@ class FocusStagePillWindow(QWidget):
         self._tray_tip_shown = False
         self._last_dev_check = 0.0
         self._auto_recover_pending = False
+        self._known_safe_output_ids: set[str] = set()
+        self._pending_prefer_output: Optional[str] = None
+        self._pending_retries: int = 0
         self._paper_grain = _build_paper_grain_pixmap(96)
 
         self._setup_window_flags()
@@ -1252,6 +1258,13 @@ class FocusStagePillWindow(QWidget):
         self.engine = engine
         self._gpu_label = engine.gpu_label
         self._auto_recover_pending = False
+        self._pending_prefer_output = None
+        self._pending_retries = 0
+        self._known_safe_output_ids = {
+            eid
+            for eid, ename in get_live_active_output_endpoints()
+            if is_safe_playback_endpoint_name(ename)
+        }
         self._engine_loading = False
         self._status_override = ""
         self._sync_ui_from_engine()
@@ -1461,7 +1474,7 @@ class FocusStagePillWindow(QWidget):
             self.engine.focus_monitor.set_pace(self.settings.focus_pace)
 
     def _check_audio_device_health(self) -> None:
-        """Auto-recover from Bluetooth disconnect/reconnect or default playback switch (<0.3s, no GPU reload)."""
+        """Auto-recover from Bluetooth disconnect/reconnect, headphone swap, or default switch (<0.3s, no GPU reload)."""
         if self._engine_loading or self.engine is None:
             return
         now = time.perf_counter()
@@ -1469,25 +1482,69 @@ class FocusStagePillWindow(QWidget):
             return
         self._last_dev_check = now
 
-        # 1) Output WASAPI stream died/stalled (e.g. Bluetooth went out of range or reconnected)
-        if self._auto_recover_pending or self.engine.is_output_stalled(timeout_sec=2.0):
-            ok = self.engine.hot_swap_audio_streams()
+        live_endpoints = get_live_active_output_endpoints()
+        safe_endpoints = [(eid, ename) for eid, ename in live_endpoints if is_safe_playback_endpoint_name(ename)]
+        safe_id_set = {eid for eid, _ in safe_endpoints}
+        newly_added = [
+            (eid, ename)
+            for eid, ename in safe_endpoints
+            if self._known_safe_output_ids and eid not in self._known_safe_output_ids
+        ]
+        if safe_endpoints:
+            self._known_safe_output_ids = safe_id_set
+
+        active_id = self.engine.active_output_id
+        endpoint_gone = bool(active_id) and bool(live_endpoints) and (active_id not in safe_id_set)
+
+        # 1) Output WASAPI stream died/stalled or current headphone disappeared from Core Audio
+        if self._auto_recover_pending or endpoint_gone or self.engine.is_output_stalled(timeout_sec=2.0):
+            hint = None
+            if self.settings.output_device_keyword is None:
+                if newly_added:
+                    hint = next(
+                        (ename for _, ename in newly_added if _is_bluetooth_hint(ename)),
+                        newly_added[-1][1],
+                    )
+                elif self._pending_prefer_output:
+                    hint = self._pending_prefer_output
+            ok = self.engine.hot_swap_audio_streams(prefer_recent_output=hint)
             self._auto_recover_pending = not ok
+            self._pending_prefer_output = None if ok else hint
             return
 
-        # 2) In '自动耳机' mode, follow live Windows default playback changes (e.g. Bluetooth reconnected!)
+        # 2) In '自动耳机' mode, switch immediately when a NEW headphone/playback device connects
+        #    (even if Windows default output stays pinned on CABLE Input or speakers!)
         if self.settings.output_device_keyword is None:
+            if newly_added:
+                preferred_pair = next(
+                    ((eid, ename) for eid, ename in newly_added if _is_bluetooth_hint(ename)),
+                    newly_added[-1],
+                )
+                target_id, preferred_new = preferred_pair
+                ok = self.engine.hot_swap_audio_streams(prefer_recent_output=preferred_new)
+                landed = ok and (
+                    self.engine.active_output_id == target_id
+                    or preferred_new.lower() in self.engine.active_output_name.lower()
+                )
+                if landed:
+                    self._auto_recover_pending = False
+                    self._pending_prefer_output = None
+                    self._pending_retries = 0
+                else:
+                    self._pending_retries += 1
+                    if self._pending_retries <= 3:
+                        # Bluetooth A2DP can take ~1-3s to appear in PortAudio after Core Audio PnP
+                        self._known_safe_output_ids.discard(target_id)
+                        self._pending_prefer_output = preferred_new
+                    else:
+                        self._pending_retries = 0
+                        self._pending_prefer_output = None
+                    self._auto_recover_pending = not ok
+                return
+
+            # Also follow manual Windows default playback changes (e.g. taskbar volume device switcher)
             live_id, live_name = get_live_default_output_endpoint()
-            low = live_name.lower()
-            is_safe = (
-                bool(live_id)
-                and "cable" not in low
-                and "vb-audio" not in low
-                and "hands-free" not in low
-                and "ag audio" not in low
-                and "免提" not in low
-            )
-            if is_safe and live_id != self.engine.active_output_id:
+            if is_safe_playback_endpoint_name(live_name) and live_id and live_id != active_id:
                 ok = self.engine.hot_swap_audio_streams()
                 self._auto_recover_pending = not ok
 

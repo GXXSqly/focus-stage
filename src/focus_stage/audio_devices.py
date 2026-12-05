@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import sys
 from typing import Optional
+import warnings
 
 import sounddevice as sd
 
@@ -35,8 +36,10 @@ def _is_bluetooth_hint(name: str) -> bool:
         "bluetooth",
         "蓝牙",
         "耳机",
+        "头戴",
         "headphone",
         "headset",
+        "earphone",
         "earbuds",
         "airpods",
         "freebuds",
@@ -45,8 +48,30 @@ def _is_bluetooth_hint(name: str) -> bool:
         "bose",
         "wh-1000",
         "wf-1000",
+        "sony",
+        "beats",
+        "sennheiser",
+        "jbl",
+        "soundcore",
+        "marshall",
+        "edifier",
+        "漫步者",
+        "usb audio",
+        "dac",
     )
     return any(k in low for k in keywords) and not _is_hands_free(name)
+
+
+def is_safe_playback_endpoint_name(name: str) -> bool:
+    """Return True if a Windows playback endpoint is a safe stereo listening device (not VB-Cable / HFP)."""
+    if not name:
+        return False
+    low = name.lower()
+    if "cable" in low or "vb-audio" in low:
+        return False
+    if _is_hands_free(name):
+        return False
+    return True
 
 
 def refresh_audio_devices() -> None:
@@ -79,7 +104,9 @@ def get_live_default_output_endpoint() -> tuple[str, str]:
         except Exception:
             pass
 
-        spk = AudioUtilities.GetSpeakers()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            spk = AudioUtilities.GetSpeakers()
         if spk is None:
             return "", ""
         dev_id = str(getattr(spk, "id", "") or "")
@@ -87,6 +114,55 @@ def get_live_default_output_endpoint() -> tuple[str, str]:
         return dev_id, friendly
     except Exception:
         return "", ""
+    finally:
+        if com_inited:
+            try:
+                import comtypes
+
+                comtypes.CoUninitialize()
+            except Exception:
+                pass
+
+
+def get_live_active_output_endpoints() -> list[tuple[str, str]]:
+    """Return all currently ACTIVE Windows Core Audio render endpoints as [(id, friendly_name), ...].
+
+    Does NOT disturb running PortAudio streams and immediately reflects Bluetooth / USB plug-in & unplug
+    even when the Windows default playback device is pinned to VB-Cable or speakers.
+    """
+    if sys.platform != "win32":
+        return []
+    com_inited = False
+    try:
+        import comtypes
+        from pycaw.constants import DEVICE_STATE, EDataFlow
+        from pycaw.pycaw import AudioUtilities
+
+        try:
+            comtypes.CoInitialize()
+            com_inited = True
+        except Exception:
+            pass
+
+        enum = AudioUtilities.GetDeviceEnumerator()
+        col = enum.EnumAudioEndpoints(EDataFlow.eRender.value, DEVICE_STATE.ACTIVE.value)
+        count = int(col.GetCount())
+        results: list[tuple[str, str]] = []
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            for i in range(count):
+                try:
+                    imm = col.Item(i)
+                    dev_id = str(imm.GetId() or "")
+                    dev = AudioUtilities.CreateDevice(imm)
+                    friendly = str(getattr(dev, "FriendlyName", "") or "")
+                    if dev_id and friendly:
+                        results.append((dev_id, friendly))
+                except Exception:
+                    continue
+        return results
+    except Exception:
+        return []
     finally:
         if com_inited:
             try:
@@ -142,7 +218,10 @@ def find_vbcable_capture_device() -> Optional[AudioDeviceInfo]:
     return candidates[0]
 
 
-def find_preferred_playback_device(prefer_keyword: Optional[str] = None) -> Optional[AudioDeviceInfo]:
+def find_preferred_playback_device(
+    prefer_keyword: Optional[str] = None,
+    prefer_recent_name: Optional[str] = None,
+) -> Optional[AudioDeviceInfo]:
     """Find the best stereo playback device, avoiding CABLE Input and Bluetooth Hands-Free."""
     all_devs = list_audio_devices(wasapi_only=False)
     outputs = [
@@ -163,6 +242,18 @@ def find_preferred_playback_device(prefer_keyword: Optional[str] = None) -> Opti
         if matched:
             matched.sort(key=lambda d: (0 if d.is_wasapi else 1))
             return matched[0]
+
+    # 0) If a specific newly connected headphone/device was just detected, switch to it directly
+    if prefer_recent_name:
+        low_rec = prefer_recent_name.lower()
+        matched_rec = [
+            d
+            for d in outputs
+            if d.name.lower() == low_rec or low_rec in d.name.lower() or d.name.lower() in low_rec
+        ]
+        if matched_rec:
+            matched_rec.sort(key=lambda d: (0 if d.is_wasapi else 1))
+            return matched_rec[0]
 
     # 1) Prefer live Windows default WASAPI playback endpoint (reflects Bluetooth reconnects!)
     _, live_default_name = get_live_default_output_endpoint()

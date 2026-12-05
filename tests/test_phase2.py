@@ -204,9 +204,39 @@ def test_4d_continuous_flow_and_anti_false_ducking() -> None:
     )
 
 
+def test_headphone_swap_detection() -> None:
+    """Verify safe endpoint filtering, live Core Audio enumeration, and prefer_recent_name selection."""
+    from focus_stage.audio_devices import (
+        find_preferred_playback_device,
+        get_live_active_output_endpoints,
+        is_safe_playback_endpoint_name,
+    )
+
+    assert not is_safe_playback_endpoint_name("CABLE Input (VB-Audio Virtual Cable)")
+    assert not is_safe_playback_endpoint_name("CABLE In 16ch (VB-Audio Virtual Cable)")
+    assert not is_safe_playback_endpoint_name("Headset (Bluetooth Hands-Free AG Audio)")
+    assert not is_safe_playback_endpoint_name("耳机 (免提)")
+    assert is_safe_playback_endpoint_name("Bluetooth Stereo Headphones")
+    assert is_safe_playback_endpoint_name("Speakers (Realtek(R) Audio)")
+
+    active = get_live_active_output_endpoints()
+    safe = [(eid, ename) for eid, ename in active if is_safe_playback_endpoint_name(ename)]
+    assert len(safe) >= 1, f"Expected at least 1 active safe playback endpoint, got: {active}"
+
+    # Verify prefer_recent_name selects a matching active safe device directly
+    sample_name = safe[0][1]
+    picked = find_preferred_playback_device(prefer_recent_name=sample_name)
+    assert picked is not None, "find_preferred_playback_device returned None"
+    assert sample_name.lower() in picked.name.lower() or picked.name.lower() in sample_name.lower(), (
+        f"Expected picked device to match '{sample_name}', got '{picked.name}'"
+    )
+    print(f"[PASS] headphone_swap_detection | safe_endpoints={len(safe)} | picked='{picked.name}'")
+
+
 if __name__ == "__main__":
     test_phase2_dsp_speed_and_quality()
     test_20ms_vocal_only_ducking()
     test_4d_continuous_flow_and_anti_false_ducking()
+    test_headphone_swap_detection()
     test_live_monitors()
     print("ALL PHASE 2 TESTS PASSED!")

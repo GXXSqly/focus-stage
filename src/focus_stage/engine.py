@@ -19,6 +19,7 @@ from focus_stage.audio_devices import (
     AudioDeviceInfo,
     find_preferred_playback_device,
     find_vbcable_capture_device,
+    get_live_active_output_endpoints,
     get_live_default_output_endpoint,
     refresh_audio_devices,
     resolve_device_by_spec,
@@ -183,11 +184,14 @@ class FocusStageEngine:
             and is_process_loopback_supported()
         )
 
-    def _resolve_devices(self) -> tuple[Optional[AudioDeviceInfo], AudioDeviceInfo]:
+    def _resolve_devices(
+        self,
+        prefer_recent_output: Optional[str] = None,
+    ) -> tuple[Optional[AudioDeviceInfo], AudioDeviceInfo]:
         if self.output_device_spec is not None:
             out_dev = resolve_device_by_spec(self.output_device_spec, is_input=False)
         else:
-            out_dev = find_preferred_playback_device()
+            out_dev = find_preferred_playback_device(prefer_recent_name=prefer_recent_output)
             if out_dev is None:
                 raise RuntimeError("未找到可用的立体声输出设备（耳机/扬声器）")
 
@@ -269,6 +273,7 @@ class FocusStageEngine:
         capture_mode: str | None = None,
         capture_process_name: str | None = None,
         update_capture: bool = False,
+        prefer_recent_output: str | None = None,
         status_cb=None,
     ) -> bool:
         """Refresh PortAudio & re-open WASAPI / Process Loopback streams on the Main Thread (<0.3s, NO GPU reload!)."""
@@ -287,7 +292,11 @@ class FocusStageEngine:
             refresh_audio_devices()
 
             try:
-                self.start_streams(status_cb=status_cb, start_monitors=False)
+                self.start_streams(
+                    status_cb=status_cb,
+                    start_monitors=False,
+                    prefer_recent_output=prefer_recent_output,
+                )
             except Exception as exc:
                 with self._telemetry_lock:
                     self._telemetry.running = False
@@ -315,7 +324,12 @@ class FocusStageEngine:
                 self._telemetry.last_error = ""
             return True
 
-    def start_streams(self, status_cb=None, start_monitors: bool = True) -> None:
+    def start_streams(
+        self,
+        status_cb=None,
+        start_monitors: bool = True,
+        prefer_recent_output: Optional[str] = None,
+    ) -> None:
         """Open WASAPI audio streams and monitors (MUST run on a long-lived thread / main thread)."""
         def _log(msg: str) -> None:
             if status_cb:
@@ -325,7 +339,7 @@ class FocusStageEngine:
             self.prepare_model(status_cb=status_cb)
         assert self.separator is not None
 
-        in_dev, out_dev = self._resolve_devices()
+        in_dev, out_dev = self._resolve_devices(prefer_recent_output=prefer_recent_output)
         model_sr = self.separator.samplerate
         out_sr = out_dev.default_samplerate
 
@@ -408,8 +422,18 @@ class FocusStageEngine:
             _log("已启动专注感知器、连麦监听与 SMTC 曲目联动")
 
         self.active_output_name = out_dev.name
-        live_id, live_name = get_live_default_output_endpoint()
-        self.active_output_id = live_id if (live_name and (live_name.lower() in out_dev.name.lower() or out_dev.name.lower() in live_name.lower())) else ""
+        matched_out_id = ""
+        out_low = out_dev.name.lower()
+        for eid, ename in get_live_active_output_endpoints():
+            en_low = ename.lower()
+            if en_low == out_low or en_low in out_low or out_low in en_low:
+                matched_out_id = eid
+                break
+        if not matched_out_id:
+            live_id, live_name = get_live_default_output_endpoint()
+            if live_name and (live_name.lower() in out_low or out_low in live_name.lower()):
+                matched_out_id = live_id
+        self.active_output_id = matched_out_id
         self._last_out_cb_time = time.perf_counter()
 
         self._worker_thread = threading.Thread(
