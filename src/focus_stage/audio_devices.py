@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 from dataclasses import dataclass
 import sys
 from typing import Optional
@@ -86,8 +87,35 @@ def refresh_audio_devices() -> None:
     sd._initialize()
 
 
+def _get_imm_friendly_name(imm) -> str:
+    """Fast single-property FriendlyName read (~0.5ms vs ~30ms for AudioUtilities.CreateDevice)."""
+    try:
+        import comtypes
+        from pycaw.api.mmdeviceapi.depend import PROPERTYKEY
+
+        pkey = PROPERTYKEY()
+        pkey.fmtid = comtypes.GUID("{A45C254E-DF1C-4EFD-8020-67D146A850E0}")
+        pkey.pid = 14  # PKEY_Device_FriendlyName
+        store = imm.OpenPropertyStore(0)  # STGM_READ
+        val = store.GetValue(ctypes.byref(pkey))
+        name = str(val.GetValue() or "")
+        if name:
+            return name
+    except Exception:
+        pass
+    try:
+        from pycaw.pycaw import AudioUtilities
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            dev = AudioUtilities.CreateDevice(imm)
+        return str(getattr(dev, "FriendlyName", "") or "")
+    except Exception:
+        return ""
+
+
 def get_live_default_output_endpoint() -> tuple[str, str]:
-    """Query live Windows default playback endpoint (id, friendly_name) via Core Audio.
+    """Query live Windows default playback endpoint (id, friendly_name) via Core Audio (~2ms).
 
     Does NOT disturb running PortAudio streams and immediately reflects Bluetooth reconnects.
     """
@@ -96,6 +124,7 @@ def get_live_default_output_endpoint() -> tuple[str, str]:
     com_inited = False
     try:
         import comtypes
+        from pycaw.constants import EDataFlow, ERole
         from pycaw.pycaw import AudioUtilities
 
         try:
@@ -104,13 +133,12 @@ def get_live_default_output_endpoint() -> tuple[str, str]:
         except Exception:
             pass
 
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", UserWarning)
-            spk = AudioUtilities.GetSpeakers()
-        if spk is None:
+        enum = AudioUtilities.GetDeviceEnumerator()
+        imm = enum.GetDefaultAudioEndpoint(EDataFlow.eRender.value, ERole.eMultimedia.value)
+        if imm is None:
             return "", ""
-        dev_id = str(getattr(spk, "id", "") or "")
-        friendly = str(getattr(spk, "FriendlyName", "") or "")
+        dev_id = str(imm.GetId() or "")
+        friendly = _get_imm_friendly_name(imm)
         return dev_id, friendly
     except Exception:
         return "", ""
@@ -125,10 +153,10 @@ def get_live_default_output_endpoint() -> tuple[str, str]:
 
 
 def get_live_active_output_endpoints() -> list[tuple[str, str]]:
-    """Return all currently ACTIVE Windows Core Audio render endpoints as [(id, friendly_name), ...].
+    """Return all currently ACTIVE Windows Core Audio render endpoints as [(id, friendly_name), ...] (~2.5ms).
 
     Does NOT disturb running PortAudio streams and immediately reflects Bluetooth / USB plug-in & unplug
-    even when the Windows default playback device is pinned to VB-Cable or speakers.
+    even when the Windows default playback device is pinned to speakers.
     """
     if sys.platform != "win32":
         return []
@@ -148,18 +176,15 @@ def get_live_active_output_endpoints() -> list[tuple[str, str]]:
         col = enum.EnumAudioEndpoints(EDataFlow.eRender.value, DEVICE_STATE.ACTIVE.value)
         count = int(col.GetCount())
         results: list[tuple[str, str]] = []
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", UserWarning)
-            for i in range(count):
-                try:
-                    imm = col.Item(i)
-                    dev_id = str(imm.GetId() or "")
-                    dev = AudioUtilities.CreateDevice(imm)
-                    friendly = str(getattr(dev, "FriendlyName", "") or "")
-                    if dev_id and friendly:
-                        results.append((dev_id, friendly))
-                except Exception:
-                    continue
+        for i in range(count):
+            try:
+                imm = col.Item(i)
+                dev_id = str(imm.GetId() or "")
+                friendly = _get_imm_friendly_name(imm)
+                if dev_id and friendly:
+                    results.append((dev_id, friendly))
+            except Exception:
+                continue
         return results
     except Exception:
         return []

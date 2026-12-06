@@ -633,6 +633,11 @@ class ProcessLoopbackStream:
                         pkt = wintypes.UINT(0)
                         hr = _vcall(cap, 5, ctypes.c_long, [ctypes.POINTER(wintypes.UINT)], ctypes.byref(pkt))
                         if hr != 0:
+                            print(
+                                f"[{time.strftime('%H:%M:%S')}] [ProcessLoopback] GetNextPacketSize hr=0x{hr & 0xFFFFFFFF:08X} pid={proc.pid}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
                             break
 
                         got_any = False
@@ -680,8 +685,8 @@ class ProcessLoopbackStream:
                         if got_any:
                             last_packet_time = now
                             last_silence_feed = now
-                        elif (now - last_packet_time) >= 0.35:
-                            # ONLY feed real-time-paced silence after >= 350ms of true pause (NEVER between live packets!)
+                        elif (now - last_packet_time) >= 0.20:
+                            # ONLY feed real-time-paced silence after >= 200ms of true pause (NEVER between live packets!)
                             if (now - last_silence_feed) >= 0.010:
                                 n_sil = min(1920, max(480, int(round((now - last_silence_feed) * self.samplerate))))
                                 self._on_audio(

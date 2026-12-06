@@ -66,14 +66,14 @@ from focus_stage.system_integration import (
 
 
 LATENCY_PROFILES: dict[str, tuple[float, float, float]] = {
-    "fast": (0.20, 0.15, 0.08),
-    "balanced": (0.28, 0.25, 0.10),
+    "fast": (0.22, 0.15, 0.08),
+    "balanced": (0.48, 0.22, 0.10),
 }
 
 MODEL_LABELS: list[tuple[str, str, str]] = [
-    ("roformer", "RoFormer", "超纯人声 · RoFormer（推荐）"),
-    ("scnet", "SCNet 4轨", "4 轨全能 · SCNet-Large"),
-    ("vocals_ft", "Demucs", "轻量精调人声 · Demucs"),
+    ("scnet", "SCNet 4轨", "轻量 4 轨 · SCNet-Large（省卡推荐）"),
+    ("roformer", "RoFormer", "极致清唱 · RoFormer（发烧高负载）"),
+    ("vocals_ft", "Demucs", "经典精调人声 · Demucs"),
 ]
 
 # Warm vintage stationery & analog Hi-Fi accent palette
@@ -362,8 +362,14 @@ class _EngineStarterThread(QThread):
             hop, la, fade = LATENCY_PROFILES[lat]
             if model == "roformer":
                 ctx = 2.2 if lat == "fast" else 3.0
+                if lat == "balanced":
+                    # 0.52s hop halves RoFormer GPU load (~60% -> ~32%) & raises anti-stutter ceiling to 520ms!
+                    hop = 0.52
             elif model == "scnet":
-                ctx = 2.5 if lat == "fast" else 4.0
+                ctx = 2.4 if lat == "fast" else 3.2
+                if lat == "balanced":
+                    # 0.52s hop + 3.2s ctx keeps SCNet ultra-light (~0.4-0.5 GB VRAM, ~14% GPU, ~440ms headroom!)
+                    hop = 0.52
             else:
                 ctx = None
 
@@ -412,6 +418,7 @@ class FocusStagePillWindow(QWidget):
         self._known_safe_output_ids: set[str] = set()
         self._pending_prefer_output: Optional[str] = None
         self._pending_retries: int = 0
+        self._endpoint_gone_strikes: int = 0
         self._paper_grain = _build_paper_grain_pixmap(96)
 
         self._setup_window_flags()
@@ -1112,7 +1119,7 @@ class FocusStagePillWindow(QWidget):
 
         m_short = next((s for mid, s, _ in MODEL_LABELS if mid == self.settings.model_name), self.settings.model_name)
         self.btn_model_chip.setText(f"{m_short} ▾")
-        self.btn_latency_chip.setText("极速 ~0.8s ▾" if self.settings.latency == "fast" else "均衡 ~1.0s ▾")
+        self.btn_latency_chip.setText("极速 ~0.8s ▾" if self.settings.latency == "fast" else "均衡 · 防卡 ▾")
         if self.settings.output_device_keyword:
             short = self.settings.output_device_keyword.replace("(Realtek(R) Audio)", "").replace("耳机", "").strip(" ()")
             self.btn_output_chip.setText(f"{short[:14]} ▾")
@@ -1187,7 +1194,7 @@ class FocusStagePillWindow(QWidget):
     def _popup_latency_menu(self) -> None:
         menu = QMenu(self)
         grp = QActionGroup(menu)
-        for key, label in (("balanced", "均衡模式（推荐，约 1.0 秒）"), ("fast", "极速模式（约 0.8 秒）")):
+        for key, label in (("balanced", "均衡模式（推荐，省卡防卡，约 1.1 秒）"), ("fast", "极速模式（低延迟，约 0.8 秒）")):
             a = menu.addAction(label)
             a.setCheckable(True)
             a.setChecked(self.settings.latency == key)
@@ -1260,6 +1267,7 @@ class FocusStagePillWindow(QWidget):
         self._auto_recover_pending = False
         self._pending_prefer_output = None
         self._pending_retries = 0
+        self._endpoint_gone_strikes = 0
         self._known_safe_output_ids = {
             eid
             for eid, ename in get_live_active_output_endpoints()
@@ -1292,6 +1300,7 @@ class FocusStagePillWindow(QWidget):
             return
         if key == "b":
             bypass_on = self.engine.mixer.toggle_bypass()
+            self.engine._new_audio_event.set()
             if bypass_on:
                 # Privacy: release physical mic immediately while bypassed
                 self.engine.voice_monitor.set_enabled(False)
@@ -1389,6 +1398,7 @@ class FocusStagePillWindow(QWidget):
         if self._updating_controls or self.engine is None or self.engine.mixer is None:
             return
         self.engine.mixer.set_stem_gains(vocals=value / 100.0)
+        self.engine._new_audio_event.set()
 
     def _on_accomp_slider(self, value: int) -> None:
         self.lbl_accomp_val.setText(f"{value}%")
@@ -1396,6 +1406,7 @@ class FocusStagePillWindow(QWidget):
             return
         g = value / 100.0
         self.engine.mixer.set_stem_gains(drums=g, bass=g, other=g)
+        self.engine._new_audio_event.set()
 
     def _on_focus_depth_slider(self, value: int) -> None:
         self.lbl_focus_val.setText(f"{value}%")
@@ -1482,22 +1493,39 @@ class FocusStagePillWindow(QWidget):
             return
         self._last_dev_check = now
 
+        active_id = self.engine.active_output_id
         live_endpoints = get_live_active_output_endpoints()
         safe_endpoints = [(eid, ename) for eid, ename in live_endpoints if is_safe_playback_endpoint_name(ename)]
         safe_id_set = {eid for eid, _ in safe_endpoints}
         newly_added = [
             (eid, ename)
             for eid, ename in safe_endpoints
-            if self._known_safe_output_ids and eid not in self._known_safe_output_ids
+            if self._known_safe_output_ids and eid not in self._known_safe_output_ids and eid != active_id
         ]
+
+        stalled = self.engine.is_output_stalled(timeout_sec=2.0)
+        raw_gone = bool(active_id) and bool(live_endpoints) and (active_id not in safe_id_set)
+        if raw_gone:
+            self._endpoint_gone_strikes += 1
+        else:
+            self._endpoint_gone_strikes = 0
+        # Debounce single transient COM hiccups while the audio stream is still healthy & running
+        endpoint_gone = raw_gone and (stalled or self._endpoint_gone_strikes >= 2)
+
         if safe_endpoints:
-            self._known_safe_output_ids = safe_id_set
+            # Keep active_id in known set during a single transient miss so recovery never triggers a bogus swap
+            if raw_gone and not endpoint_gone:
+                self._known_safe_output_ids = safe_id_set | {active_id}
+            else:
+                self._known_safe_output_ids = safe_id_set
 
-        active_id = self.engine.active_output_id
-        endpoint_gone = bool(active_id) and bool(live_endpoints) and (active_id not in safe_id_set)
-
-        # 1) Output WASAPI stream died/stalled or current headphone disappeared from Core Audio
-        if self._auto_recover_pending or endpoint_gone or self.engine.is_output_stalled(timeout_sec=2.0):
+        # 1) Output WASAPI stream died/stalled or current headphone confirmed gone from Core Audio
+        if self._auto_recover_pending or endpoint_gone or stalled:
+            reason = (
+                "recover_pending"
+                if self._auto_recover_pending
+                else ("stalled" if stalled else "endpoint_gone")
+            )
             hint = None
             if self.settings.output_device_keyword is None:
                 if newly_added:
@@ -1507,13 +1535,19 @@ class FocusStagePillWindow(QWidget):
                     )
                 elif self._pending_prefer_output:
                     hint = self._pending_prefer_output
+            print(
+                f"[{time.strftime('%H:%M:%S')}] [AudioHealth] hot_swap reason={reason} hint={hint}",
+                file=sys.stderr,
+                flush=True,
+            )
+            self._endpoint_gone_strikes = 0
             ok = self.engine.hot_swap_audio_streams(prefer_recent_output=hint)
             self._auto_recover_pending = not ok
             self._pending_prefer_output = None if ok else hint
             return
 
         # 2) In '自动耳机' mode, switch immediately when a NEW headphone/playback device connects
-        #    (even if Windows default output stays pinned on CABLE Input or speakers!)
+        #    (even if Windows default output stays pinned on speakers!)
         if self.settings.output_device_keyword is None:
             if newly_added:
                 preferred_pair = next(
@@ -1521,6 +1555,11 @@ class FocusStagePillWindow(QWidget):
                     newly_added[-1],
                 )
                 target_id, preferred_new = preferred_pair
+                print(
+                    f"[{time.strftime('%H:%M:%S')}] [AudioHealth] hot_swap reason=newly_added target={preferred_new}",
+                    file=sys.stderr,
+                    flush=True,
+                )
                 ok = self.engine.hot_swap_audio_streams(prefer_recent_output=preferred_new)
                 landed = ok and (
                     self.engine.active_output_id == target_id
@@ -1544,7 +1583,12 @@ class FocusStagePillWindow(QWidget):
 
             # Also follow manual Windows default playback changes (e.g. taskbar volume device switcher)
             live_id, live_name = get_live_default_output_endpoint()
-            if is_safe_playback_endpoint_name(live_name) and live_id and live_id != active_id:
+            if is_safe_playback_endpoint_name(live_name) and live_id and active_id and live_id != active_id:
+                print(
+                    f"[{time.strftime('%H:%M:%S')}] [AudioHealth] hot_swap reason=default_changed to={live_name}",
+                    file=sys.stderr,
+                    flush=True,
+                )
                 ok = self.engine.hot_swap_audio_streams()
                 self._auto_recover_pending = not ok
 
@@ -1586,7 +1630,8 @@ class FocusStagePillWindow(QWidget):
         v = self.engine.voice_monitor.snapshot()
         ms = self.engine.media_monitor.snapshot()
         pkey = str(m["preset_key"])
-        spinning = not t.gpu_sleeping
+        idle_mode = self.engine.mixer.idle_kind()
+        spinning = ms.is_playing or (not t.gpu_sleeping)
 
         track_short = ms.display_text
         if len(track_short) > 30:
@@ -1598,6 +1643,8 @@ class FocusStagePillWindow(QWidget):
             color_hex, fast, hint = "#B91C1C", True, f"异常：{t.last_error}"
         elif m["bypass"]:
             color_hex, fast, hint = "#A67C2E", False, (f"♪ {track_short} · 直通" if track_short else "直通模式 · 零 AI 延迟")
+        elif idle_mode == "original":
+            color_hex, fast, hint = "#4D7C5B", False, (f"♪ {track_short}" if track_short else "原声模式 · 0% GPU")
         elif v.ducking_active:
             who = "你开口" if v.mic_speaking else (v.remote_app_name or "保持中")
             color_hex, fast, hint = "#C96A2B", True, f"正在 20ms 压低原唱（{who}）"
@@ -1665,6 +1712,11 @@ class FocusStagePillWindow(QWidget):
 
             if self._auto_recover_pending:
                 self.lbl_live_status.setText("耳机已断开 · 等待重连自动恢复")
+            elif m["bypass"]:
+                if t.vram_offloaded:
+                    self.lbl_live_status.setText("直通模式 · 0% GPU 算力（模型已暂存内存，显存已释放）")
+                else:
+                    self.lbl_live_status.setText("直通模式 · 0% GPU 算力（3 秒后自动释放显存）")
             elif v.ducking_active:
                 src = "你在说话" if v.mic_speaking else (v.remote_app_name or "语音防抖")
                 self.lbl_live_status.setText(f"20ms 消原唱触发中 · {src}")
@@ -1673,6 +1725,11 @@ class FocusStagePillWindow(QWidget):
                     self.lbl_live_status.setText(
                         f"{f.context_label} · 退远 {int(round(f.effective_amount * 100))}% / 上限 {int(round(f.depth * 100))}%"
                     )
+                elif t.coaxial_sleeping:
+                    if t.vram_offloaded:
+                        self.lbl_live_status.setText("双开休眠 · 0% GPU（显存已释放，干活/说话无感唤醒）")
+                    else:
+                        self.lbl_live_status.setText("双开休眠 · 0% GPU（同轴待命，干活/说话零跳秒唤醒）")
                 else:
                     self.lbl_live_status.setText("双开待命 · 按工作强度润物细无声调节，开口 20ms 消原唱")
             elif f.enabled:
@@ -1688,11 +1745,25 @@ class FocusStagePillWindow(QWidget):
                 self.lbl_live_status.setText(f"连麦待命 · {mic_info}")
             elif m["midnight"] > 0.1:
                 self.lbl_live_status.setText("深夜护耳已开启 · 柔化高频与重鼓")
+            elif idle_mode == "original":
+                if t.vram_offloaded:
+                    self.lbl_live_status.setText("原声均衡 · 0% GPU 算力（模型已暂存内存，显存已释放）")
+                else:
+                    self.lbl_live_status.setText("原声均衡 · 0% GPU 算力（热待命中，切分轨无缝唤醒）")
             else:
                 self.lbl_live_status.setText(f"{m['preset']} · 实时分轨运行中")
 
             self.bar_focus.setValue(int(round(f.effective_amount * 100)) if f.enabled else 0)
-            self.lbl_perf.setText("休眠" if t.gpu_sleeping else f"{self._gpu_label} · {t.infer_ms_avg:.0f}ms")
+            if m["bypass"]:
+                self.lbl_perf.setText("直通 · 显存已释" if t.vram_offloaded else "直通 · 0% GPU")
+            elif idle_mode == "original":
+                self.lbl_perf.setText("原声 · 显存已释" if t.vram_offloaded else "原声 · 0% GPU")
+            elif t.coaxial_sleeping:
+                self.lbl_perf.setText("休眠 · 显存已释" if t.vram_offloaded else "休眠 · 0% GPU")
+            elif t.gpu_sleeping:
+                self.lbl_perf.setText("静音 · 0% GPU")
+            else:
+                self.lbl_perf.setText(f"{self._gpu_label} · {t.infer_ms_avg:.0f}ms")
 
     def closeEvent(self, event) -> None:
         event.ignore()

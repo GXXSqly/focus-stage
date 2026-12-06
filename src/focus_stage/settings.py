@@ -12,7 +12,7 @@ CONFIG_PATH = Path(__file__).resolve().parents[2] / "focus_stage_config.json"
 
 @dataclass
 class UserSettings:
-    model_name: str = "roformer"
+    model_name: str = "scnet"
     latency: str = "balanced"
     preset_key: str = "2"
     focus_depth_manual: float = 0.50   # 专注模式默认立刻推远 50%

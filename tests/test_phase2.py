@@ -90,6 +90,7 @@ def test_live_monitors() -> None:
     vm = VoiceActivityMonitor(mic_vad_mode="call_only")
     vm.set_enabled(True)
     vm.start()
+    time.sleep(0.25)  # Allow initial background session poll to settle before simulating a call
     assert vm.is_mic_open() is False, "In default 'call_only' mode, mic MUST stay closed when not in a voice call!"
 
     # Simulate joining Tencent Meeting (active capture session) -> mic opens automatically; hang up -> closes!
@@ -233,10 +234,63 @@ def test_headphone_swap_detection() -> None:
     print(f"[PASS] headphone_swap_detection | safe_endpoints={len(safe)} | picked='{picked.name}'")
 
 
+def test_v04_coaxial_bridge_and_asrc() -> None:
+    """Verify 20ms Mid-Side vocal wake bridge, idle_kind rules, and cubic-Hermite ASRC continuity."""
+    import math
+    from focus_stage.engine import _resample_stems_cubic
+
+    # 1) Mixer idle_kind + auto-sleep eligibility
+    mx = RealtimeStemMixer(samplerate=48000)
+    mx.apply_preset("1")
+    assert mx.idle_kind() == "original" and not mx.is_auto_sleep_preset()
+    mx.set_stem_gains(vocals=0.5)
+    assert mx.idle_kind() == "active"
+    mx.apply_preset("4")
+    assert mx.idle_kind() == "active" and mx.is_auto_sleep_preset()
+    mx.set_bypass(True)
+    assert mx.idle_kind() == "bypass" and not mx.is_auto_sleep_preset()
+
+    # 2) 20ms Mid-Side vocal wake bridge (ducks center vocal >12 dB while keeping bass & stereo side)
+    mx.apply_preset("4")
+    n = 960
+    tt = np.arange(n, dtype=np.float32) / 48000.0
+    stems_v = np.zeros((n, 5, 2), dtype=np.float32)
+    stems_v[:, 2, 0] = 0.20 * np.sin(2 * np.pi * 650.0 * tt)
+    stems_v[:, 2, 1] = stems_v[:, 2, 0]
+    for _ in range(4):
+        out_v = mx.mix_block(stems_v, stems_v[:, 2, :], vocal_duck_target=0.05, bridge_vocal_duck=True)
+    voc_db = 20.0 * math.log10(float(np.sqrt(np.mean(out_v**2))) / float(np.sqrt(np.mean(stems_v[:, 2, :]**2))))
+
+    stems_s = np.zeros((n, 5, 2), dtype=np.float32)
+    stems_s[:, 2, 0] = 0.20 * np.sin(2 * np.pi * 1200.0 * tt)
+    stems_s[:, 2, 1] = -stems_s[:, 2, 0]
+    out_s = mx.mix_block(stems_s, stems_s[:, 2, :], vocal_duck_target=0.05, bridge_vocal_duck=True)
+    side_ratio = float(np.sqrt(np.mean(out_s**2))) / float(np.sqrt(np.mean(stems_s[:, 2, :]**2)))
+    assert voc_db < -12.0, f"Mid-Side vocal bridge too weak: {voc_db:.1f} dB"
+    assert abs(side_ratio - 1.0) < 0.02, f"Stereo side altered by vocal bridge: {side_ratio:.3f}"
+
+    # 3) Cubic-Hermite ASRC boundary continuity (+0.25% micro-stretch across 5 hops)
+    hop = 4800
+    t_all = np.arange(hop * 5, dtype=np.float64) / 48000.0
+    sine = np.sin(2 * np.pi * 440.0 * t_all).astype(np.float32)
+    chunks = []
+    prev = None
+    for k in range(5):
+        blk = np.zeros((hop, 5, 2), dtype=np.float32)
+        blk[:, 2, 0] = sine[k * hop : (k + 1) * hop]
+        blk[:, 2, 1] = blk[:, 2, 0]
+        chunks.append(_resample_stems_cubic(blk, hop + 12, prev_tail=prev)[:, 2, 0])
+        prev = blk[-1:]
+    max_diff = float(np.max(np.abs(np.diff(np.concatenate(chunks)))))
+    assert max_diff < 0.062, f"Cubic ASRC boundary click detected: max_diff={max_diff:.5f}"
+    print(f"[PASS] v04_coaxial_bridge_and_asrc | bridge={voc_db:.1f} dB | side={side_ratio:.3f} | asrc_diff={max_diff:.5f}")
+
+
 if __name__ == "__main__":
     test_phase2_dsp_speed_and_quality()
     test_20ms_vocal_only_ducking()
     test_4d_continuous_flow_and_anti_false_ducking()
     test_headphone_swap_detection()
+    test_v04_coaxial_bridge_and_asrc()
     test_live_monitors()
     print("ALL PHASE 2 TESTS PASSED!")

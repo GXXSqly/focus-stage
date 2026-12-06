@@ -157,8 +157,8 @@ uv sync
 
 | Profile | Stems | Highlights | Peak VRAM | Latency |
 | :--- | :---: | :--- | :---: | :--- |
-| **`roformer`** *(default)* | 2 stems (Vocals + Accomp) | **Mel-Band-RoFormer (BF16)** — ultra-clean vocals | ~1.1 GB | Balanced ~1.0s / Fast ~0.8s |
-| **`scnet`** | 4 stems (Drums / Bass / Other / Vocals) | **SCNet-Large (FP16)** — fast & lightweight | ~0.4 GB | Balanced ~1.0s / Fast ~0.8s |
+| **`scnet`** *(default)* | 4 stems (Drums / Bass / Other / Vocals) | **SCNet-Large (FP16)** — lightweight daily workhorse & true 4-stem ear-care | ~0.4–0.6 GB (~0.15 GB when offloaded) | Balanced ~1.1s / Fast ~0.8s |
+| **`roformer`** | 2 stems (Vocals + Accomp) | **Mel-Band-RoFormer (BF16)** — audiophile acapella purity | ~1.3 GB (~0.15 GB when offloaded) | Balanced ~1.1s / Fast ~0.8s |
 | **`vocals_ft` / `htdemucs`** | 2 / 4 stems | **Meta HTDemucs** — classic fallback | ~0.8 GB | Balanced ~1.0s |
 
 <details>
@@ -182,8 +182,10 @@ uv sync
 ## 🗺️ Roadmap
 
 - [x] **v0.2 Zero-Driver Capture**: Native Windows 10/11 `WASAPI Process Loopback` captures target music players without VB-CABLE and eliminates the Windows mic indicator in non-voice modes.
-- [ ] **v0.3 Ultra-Low-Latency Streaming**: Explore `< 200 ms` causal streaming vocal models.
-- [ ] **v0.3 Broader GPU Support**: DirectML / ONNX runtime exploration for non-NVIDIA GPUs.
+- [x] **v0.3 Organic 4D Flow & Call-Gated Privacy Mic**: Smooth continuous vocal push-back by cognitive load, with physical mic strictly closed outside active voice/meeting calls.
+- [x] **v0.4 0% GPU Coaxial Sleep & Bluetooth Drift Guard**: Original, Bypass, and relaxed Dual modes drop to `0.00%` GPU and offload weights to RAM; sample-exact coaxial OLA wake-up (0ms timeline jump), 20ms Mid-Side vocal bridge, and cubic-Hermite ASRC eliminate long-session Bluetooth clock-drift underruns.
+- [ ] **v0.5 Broader GPU Support**: DirectML / ONNX Runtime backend for AMD/Intel GPUs and ultrabooks.
+- [ ] **v0.5 Ultra-Low-Latency Streaming**: Explore `< 200 ms` causal streaming vocal models.
 
 ---
 

@@ -242,3 +242,38 @@ class MidnightEarCareProcessor:
             warm = warm * float(gain)
 
         return warm.astype(np.float32, copy=False)
+
+
+class MidSideVocalBridge:
+    """Ultra-light (<0.05ms) 20ms Mid-Side vocal attenuator used ONLY during coaxial GPU wake-up.
+
+    Attenuates center-panned lead vocals (>200 Hz Mid channel) by ~13 dB while preserving
+    <200 Hz bass/kick and stereo Side accompaniment until the first AI-separated hop arrives (~0.23s).
+    """
+
+    def __init__(self, samplerate: int = 44100) -> None:
+        self.samplerate = int(samplerate)
+        nyq = 0.5 * self.samplerate
+        fc = min(180.0 / nyq, 0.45)
+        b, a = butter(2, fc, btype="low")
+        self._b = b.astype(np.float32)
+        self._a = a.astype(np.float32)
+        self._lp_z = np.zeros(max(len(a), len(b)) - 1, dtype=np.float32)
+
+    def reset(self) -> None:
+        self._lp_z.fill(0.0)
+
+    def process(self, stereo: np.ndarray, duck_curve: np.ndarray) -> np.ndarray:
+        """Apply bass-preserving Mid vocal ducking using per-sample duck_curve (N, 1) in [0, 1]."""
+        mid = 0.5 * (stereo[:, 0] + stereo[:, 1])
+        side = 0.5 * (stereo[:, 0] - stereo[:, 1])
+        mid_bass, self._lp_z = lfilter(self._b, self._a, mid, zi=self._lp_z)
+        mid_bass = mid_bass.astype(np.float32, copy=False)
+        mid_rest = mid - mid_bass
+        # Keep 15% mid residual floor so center instruments stay natural while voice pops through clearly
+        att = 0.15 + 0.85 * duck_curve[:, 0]
+        mid_out = mid_bass + mid_rest * att
+        out = np.empty_like(stereo)
+        out[:, 0] = mid_out + side
+        out[:, 1] = mid_out - side
+        return out

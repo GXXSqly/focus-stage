@@ -12,7 +12,7 @@ import threading
 from typing import Literal
 import numpy as np
 
-from focus_stage.dsp import MidnightEarCareProcessor, VocalDistanceProcessor
+from focus_stage.dsp import MidnightEarCareProcessor, MidSideVocalBridge, VocalDistanceProcessor
 
 
 @dataclass(frozen=True)
@@ -144,6 +144,7 @@ class RealtimeStemMixer:
 
         self._vocal_distance = VocalDistanceProcessor(samplerate=self.samplerate)
         self._midnight_dsp = MidnightEarCareProcessor(samplerate=self.samplerate)
+        self._ms_bridge = MidSideVocalBridge(samplerate=self.samplerate)
 
         self._preset_key = "1"
         self._preset_name = PRESETS["1"].name
@@ -193,6 +194,34 @@ class RealtimeStemMixer:
             self._target_bypass = 0.0
             return float(self._target_gains[2])
 
+    def is_bypass(self) -> bool:
+        with self._lock:
+            return bool(self._target_bypass > 0.5)
+
+    def idle_kind(self) -> Literal["active", "original", "bypass"]:
+        """Return whether GPU separation is needed ('active'), or can sleep at 0% GPU ('original'/'bypass')."""
+        with self._lock:
+            if self._target_bypass > 0.5:
+                return "bypass"
+            if (
+                self._preset_key == "1"
+                and self._preset_name != "自定义"
+                and self._target_midnight <= 0.01
+                and bool(np.all(np.abs(self._target_gains - 1.0) < 0.01))
+            ):
+                return "original"
+            return "active"
+
+    def is_auto_sleep_preset(self) -> bool:
+        """True if preset can enter coaxial 0% GPU sleep when relaxed & not on a call (Dual/Voice)."""
+        with self._lock:
+            return (
+                self._target_bypass <= 0.5
+                and self._preset_key in ("3", "4")
+                and self._preset_name != "自定义"
+                and self._target_midnight <= 0.01
+            )
+
     def set_bypass(self, enabled: bool) -> None:
         with self._lock:
             self._target_bypass = 1.0 if enabled else 0.0
@@ -225,6 +254,8 @@ class RealtimeStemMixer:
         bypass_audio: np.ndarray,
         focus_amount: float = 0.0,
         vocal_duck_target: float = 1.0,
+        force_bypass: bool = False,
+        bridge_vocal_duck: bool = False,
     ) -> np.ndarray:
         """Mix stems (N, 4 or 5, 2) with continuous focus hall DSP, 20ms vocal ducking & midnight DSP."""
         n = stems.shape[0]
@@ -232,7 +263,7 @@ class RealtimeStemMixer:
 
         with self._lock:
             target_gains = self._target_gains.copy()
-            target_bypass = self._target_bypass
+            target_bypass = 1.0 if force_bypass else self._target_bypass
             target_midnight = self._target_midnight
             master = self._master_gain
 
@@ -282,6 +313,12 @@ class RealtimeStemMixer:
             res_gain = np.minimum(np.minimum(gains_curve[:, 0], gains_curve[:, 1]), gains_curve[:, 2])[:, None]
             wet = wet + stems[:, 4, :] * res_gain
 
+        # 20ms Mid-Side vocal bridge ONLY during coaxial GPU wake-up (~0.23s) when vocal stem is not yet separated
+        if bridge_vocal_duck and (prev_duck < 0.99 or next_duck < 0.99):
+            voc_sq = float(np.mean(stems[:, 3, :] * stems[:, 3, :]))
+            if voc_sq < 1e-11:
+                wet = self._ms_bridge.process(wet, duck_curve)
+
         # Apply late-night ear-care warm treble taming & soft peak compression if enabled
         if self._current_midnight > 0.01:
             wet = self._midnight_dsp.process(wet, self._current_midnight)
@@ -299,6 +336,7 @@ class RealtimeStemMixer:
         if not np.all(np.isfinite(mixed)):
             self._vocal_distance.reset()
             self._midnight_dsp.reset()
+            self._ms_bridge.reset()
             mixed = np.nan_to_num(bypass_audio, nan=0.0, posinf=0.0, neginf=0.0)
 
         peak = float(np.max(np.abs(mixed)))

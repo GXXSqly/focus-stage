@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import threading
 import time
 from typing import Literal, Optional
 
@@ -192,6 +193,9 @@ class StreamingDemucsSeparator:
         if self.device.type == "cuda":
             self._host_in = self._host_in.pin_memory()
 
+        self._device_lock = threading.Lock()
+        self._offloaded_to_cpu = False
+
     def _load_roformer(self) -> None:
         from focus_stage.models.bs_roformer import MelBandRoformer
 
@@ -242,6 +246,58 @@ class StreamingDemucsSeparator:
         self._prev_tail.fill(0.0)
         self._has_prev = False
 
+    @property
+    def is_offloaded(self) -> bool:
+        return self._offloaded_to_cpu
+
+    def release_cuda_cache(self) -> None:
+        """Release cached temporary CUDA allocations without moving model weights."""
+        if self.device.type == "cuda":
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+
+    def offload_to_cpu(self) -> bool:
+        """Move model weights from CUDA VRAM to system RAM and free GPU memory (~1GB+ freed).
+
+        Preserves OLA _prev_tail state so coaxial passthrough -> AI wake-up stays sample-exact.
+        """
+        with self._device_lock:
+            if self.device.type != "cuda" or self._offloaded_to_cpu:
+                return False
+            self.model.to("cpu")
+            if self._vocal_model is not None:
+                self._vocal_model.to("cpu")
+            self._offloaded_to_cpu = True
+            try:
+                torch.cuda.synchronize()
+                torch.cuda.empty_cache()
+                if hasattr(torch.cuda, "ipc_collect"):
+                    torch.cuda.ipc_collect()
+            except Exception:
+                pass
+            return True
+
+    def reload_to_gpu(self) -> float:
+        """Move offloaded model weights back from RAM to CUDA VRAM (~0.15-0.45s).
+
+        Preserves OLA _prev_tail state so the very first AI hop crossfades seamlessly from coaxial sleep.
+        """
+        with self._device_lock:
+            if self.device.type != "cuda" or not self._offloaded_to_cpu:
+                return 0.0
+            t0 = time.perf_counter()
+            self.model.to(self.device)
+            if self._vocal_model is not None:
+                self._vocal_model.to(self.device)
+            try:
+                torch.cuda.synchronize()
+            except Exception:
+                pass
+            self._offloaded_to_cpu = False
+            return (time.perf_counter() - t0) * 1000.0
+
     def warmup(self, runs: int = 2) -> float:
         """Warm up cuDNN/CUDA kernels so first live audio block does not stall."""
         dummy = np.random.randn(self.window_samples, 2).astype(np.float32) * 0.01
@@ -260,6 +316,8 @@ class StreamingDemucsSeparator:
     @torch.inference_mode()
     def _infer_raw(self, window_stereo: np.ndarray) -> np.ndarray:
         """Run forward pass on stereo float32 window (W, 2) -> stems+residual (H+F, 5, 2)."""
+        if self._offloaded_to_cpu:
+            self.reload_to_gpu()
         slice_len = self.hop_samples + self.fade_samples
         end_idx = self.window_samples - self.lookahead_samples
         start_idx = end_idx - slice_len
@@ -376,3 +434,39 @@ class StreamingDemucsSeparator:
 
         self._prev_tail[:] = chunk[H : H + F]
         return emitted, infer_ms
+
+    def passthrough_window(self, window_stereo: np.ndarray) -> np.ndarray:
+        """Zero-GPU coaxial passthrough on the EXACT same OLA sample cursor as process_window().
+
+        Allows Original mode & Dual-relaxed sleep to run at 0% GPU while transitioning to/from
+        AI separation with 0.00ms timeline jump, zero repeated lyrics, and zero clicks.
+        """
+        if window_stereo.shape != (self.window_samples, 2):
+            raise ValueError(
+                f"输入窗口形状应为 {(self.window_samples, 2)}，实际为 {window_stereo.shape}"
+            )
+        F = self.fade_samples
+        H = self.hop_samples
+        slice_len = H + F
+        end_idx = self.window_samples - self.lookahead_samples
+        start_idx = end_idx - slice_len
+
+        chunk = np.zeros((slice_len, self.num_stems, 2), dtype=np.float32)
+        chunk[:, 2, :] = window_stereo[start_idx:end_idx]
+
+        if not self._has_prev:
+            emitted = chunk[:H].copy()
+            self._prev_tail[:] = chunk[H : H + F]
+            self._has_prev = True
+            return emitted
+
+        emitted = np.empty((H, self.num_stems, 2), dtype=np.float32)
+        emitted[:F] = (
+            self._prev_tail * self._fade_out[:, None, None]
+            + chunk[:F] * self._fade_in[:, None, None]
+        )
+        if H > F:
+            emitted[F:H] = chunk[F:H]
+
+        self._prev_tail[:] = chunk[H : H + F]
+        return emitted
